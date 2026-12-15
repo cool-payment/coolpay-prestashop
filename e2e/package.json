@@ -1,0 +1,13 @@
+{
+  "name": "coolpay-prestashop-e2e",
+  "private": true,
+  "description": "End-to-end tests of the CoolPay PrestaShop module against a local PrestaShop and the CoolPay dev stack.",
+  "license": "MIT",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.64.1",
+    "@types/node": "^24.0.0"
+  }
+}
