@@ -1,0 +1,29 @@
+<?xml version="1.0"?>
+<ruleset name="coolpay-prestashop">
+    <description>PHP 7.4+ compatibility (PrestaShop 8.1 runs on PHP 7.4) and PSR-12 for the module's own classes.</description>
+
+    <config name="testVersion" value="7.4-"/>
+
+    <arg name="extensions" value="php"/>
+    <arg name="colors"/>
+    <arg value="sp"/>
+
+    <file>coolpay.php</file>
+    <file>controllers</file>
+    <file>src</file>
+    <file>tests</file>
+    <file>upgrade</file>
+
+    <exclude-pattern>*/index.php</exclude-pattern>
+
+    <rule ref="PHPCompatibility"/>
+
+    <rule ref="PSR12">
+        <exclude name="Generic.Files.LineLength"/>
+        <!-- PrestaShop requires these legacy shapes: a global module class and front controller classes without a namespace. -->
+        <exclude name="PSR1.Classes.ClassDeclaration.MissingNamespace"/>
+        <exclude name="Squiz.Classes.ValidClassName.NotPascalCase"/>
+        <!-- The module file must stop when loaded outside PrestaShop (if !defined('_PS_VERSION_') exit). -->
+        <exclude name="PSR1.Files.SideEffects.FoundWithSymbols"/>
+    </rule>
+</ruleset>
