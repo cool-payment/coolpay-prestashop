@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<module>
+    <name>coolpay</name>
+    <displayName><![CDATA[CoolPay]]></displayName>
+    <version><![CDATA[1.0.0]]></version>
+    <description><![CDATA[Accept QRIS and Virtual Account payments through the CoolPay payment popup.]]></description>
+    <author><![CDATA[PT Hobicode Teknologi Indonesia]]></author>
+    <tab><![CDATA[payments_gateways]]></tab>
+    <confirmUninstall><![CDATA[Uninstall CoolPay? Orders still awaiting payment will no longer be updated.]]></confirmUninstall>
+    <is_configurable>1</is_configurable>
+    <need_instance>0</need_instance>
+    <limited_countries></limited_countries>
+</module>

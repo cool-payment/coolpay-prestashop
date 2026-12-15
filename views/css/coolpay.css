@@ -1,0 +1,23 @@
+/**
+ * CoolPay for PrestaShop.
+ *
+ * @author    PT Hobicode Teknologi Indonesia
+ * @copyright 2026 PT Hobicode Teknologi Indonesia
+ * @license   MIT
+ */
+.coolpay-pay { max-width: 560px; margin: 0 auto 2rem; }
+.coolpay-pay .card-block { padding: 1.5rem; }
+.coolpay-pay__summary { display: grid; grid-template-columns: max-content 1fr; gap: .35rem 1.5rem; margin-bottom: 1.25rem; }
+.coolpay-pay__summary dt { font-weight: 400; color: #6b7280; }
+.coolpay-pay__summary dd { margin: 0; font-weight: 600; }
+.coolpay-pay__total { font-size: 1.25rem; }
+.coolpay-pay__hint { color: #374151; }
+.coolpay-pay__message { min-height: 1.5em; color: #1f2937; }
+.coolpay-pay__button { min-width: 12rem; }
+.coolpay-pay__secured { margin: 1.25rem 0 0; font-size: .85rem; color: #6b7280; }
+.coolpay-return { margin: 1rem 0; padding: 1rem 1.25rem; border: 1px solid #e5e7eb; border-left: 4px solid #2f6fed; border-radius: 4px; background: #fff; }
+.coolpay-return--paid { border-left-color: #16a34a; }
+.coolpay-return--cancelled { border-left-color: #dc2626; }
+.coolpay-return--hold { border-left-color: #d97706; }
+.coolpay-return__title { margin-bottom: .5rem; }
+.coolpay-option { margin: 0; }

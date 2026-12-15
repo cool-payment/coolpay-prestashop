@@ -1,0 +1,58 @@
+{
+    "name": "coolpay-id/coolpay-prestashop",
+    "description": "CoolPay payment module for PrestaShop: QRIS and Virtual Account through the CoolPay popup.",
+    "type": "prestashop-module",
+    "license": "MIT",
+    "authors": [
+        {
+            "name": "PT Hobicode Teknologi Indonesia",
+            "homepage": "https://coolpay.id"
+        }
+    ],
+    "require": {
+        "php": ">=7.4",
+        "ext-json": "*",
+        "coolpay-id/coolpay-php": "^1.0"
+    },
+    "require-dev": {
+        "phpcompatibility/php-compatibility": "^10.0@alpha",
+        "phpunit/phpunit": "^9.6",
+        "squizlabs/php_codesniffer": "^4.0"
+    },
+    "repositories": [
+        {
+            "type": "path",
+            "url": "../coolpay-php",
+            "options": {
+                "symlink": false,
+                "versions": {
+                    "coolpay-id/coolpay-php": "1.0.0"
+                }
+            }
+        }
+    ],
+    "autoload": {
+        "psr-4": {
+            "CoolPay\\PrestaShop\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "CoolPay\\PrestaShop\\Tests\\": "tests/"
+        }
+    },
+    "config": {
+        "prepend-autoloader": false,
+        "sort-packages": true,
+        "platform": {
+            "php": "7.4.33"
+        },
+        "allow-plugins": {
+            "dealerdirect/phpcodesniffer-composer-installer": true
+        }
+    },
+    "scripts": {
+        "test": "phpunit",
+        "compat": "phpcs"
+    }
+}
