@@ -13,6 +13,7 @@ COMPOSER_BIN=${COMPOSER_BIN:-composer}
 SDK_DIR=$(cd "${COOLPAY_PHP_DIR:-$ROOT/../coolpay-php}" && pwd)
 VERSION=$(sed -n "s/.*\$this->version = '\([^']*\)'.*/\1/p" "$ROOT/coolpay.php")
 SDK_VERSION=$(sed -n "s/.*public const VERSION = '\([^']*\)'.*/\1/p" "$SDK_DIR/src/Client.php")
+SDK_COMMIT=$(git -C "$SDK_DIR" rev-parse --short HEAD)
 BUILD=$ROOT/build
 STAGE=$BUILD/coolpay
 OUT=$ROOT/dist/coolpay-$VERSION.zip
@@ -44,6 +45,9 @@ composer install --no-dev --optimize-autoloader --classmap-authoritative --no-in
 cp "$ROOT/composer.json" "$STAGE/composer.json"
 rm -f "$STAGE/composer.lock"
 
+# The library files init.php requires must be there (a partial export would fail at runtime).
+test -f "$STAGE/vendor/coolpay-id/coolpay-php/src/Internal/SecretStore.php"
+
 # PrestaShop expects an index.php guard in every folder.
 find "$STAGE" -type d | while read -r dir; do
   [ -f "$dir/index.php" ] || cp "$ROOT/index.php" "$dir/index.php"
@@ -52,4 +56,4 @@ done
 rm -f "$OUT"
 "$PHP" "$ROOT/bin/make-zip.php" "$BUILD" coolpay "$OUT"
 rm -rf "$BUILD"
-echo "built $OUT ($(du -h "$OUT" | cut -f1))"
+echo "built $OUT ($(du -h "$OUT" | cut -f1)), module $VERSION, coolpay-php $SDK_VERSION at $SDK_COMMIT"

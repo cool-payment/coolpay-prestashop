@@ -51,9 +51,13 @@ final class CallbackHandler
     public function __construct(callable $processorFactory, array $callbackSecrets, string $activeMode, Logger $logger)
     {
         $this->processorFactory = $processorFactory;
-        $this->callbackSecrets = array_filter($callbackSecrets, static function ($secret) {
-            return is_string($secret) && $secret !== '';
-        });
+        // Only secrets stored under the mode their prefix names (Settings guarantees it; checked again here).
+        $this->callbackSecrets = [];
+        foreach ($callbackSecrets as $secretMode => $secret) {
+            if (is_string($secret) && $secret !== '' && Webhook::secretMode($secret) === $secretMode) {
+                $this->callbackSecrets[$secretMode] = $secret;
+            }
+        }
         $this->activeMode = $activeMode;
         $this->logger = $logger;
     }
@@ -76,17 +80,11 @@ final class CallbackHandler
             return [400, ['error' => 'malformed_body']];
         }
 
-        // The secret that verifies the signature tells the mode of the callback (one check per secret).
-        $mode = null;
-        $secret = '';
-        foreach ($this->callbackSecrets as $secretMode => $candidate) {
-            if (Webhook::verifySignature($rawBody, $signature, $candidate)) {
-                $mode = (string) $secretMode;
-                $secret = $candidate;
-                break;
-            }
-        }
-        if ($mode === null) {
+        // The secret that verifies the signature tells the mode of the callback. Webhook::verify() checks every
+        // configured secret in constant time (all of them, also after a match) and returns the mode of the match.
+        $mode = Webhook::verify($rawBody, $signature, array_values($this->callbackSecrets));
+        $secret = $mode !== null ? (string) ($this->callbackSecrets[$mode] ?? '') : '';
+        if ($mode === null || $secret === '') {
             $this->logger->warning('Callback refused: ' . self::signatureProblem($signature));
 
             return [401, ['error' => 'invalid_signature']];
@@ -95,7 +93,7 @@ final class CallbackHandler
         try {
             $body = Webhook::constructEvent($rawBody, $signature, $secret);
         } catch (SignatureVerificationException $e) {
-            // Not reachable after verifySignature(); kept so a library change cannot turn into a 500.
+            // Not reachable after Webhook::verify(); kept so a library change cannot turn into a 500.
             $this->logger->warning('Callback refused: ' . $e->getMessage());
 
             return [401, ['error' => 'invalid_signature']];

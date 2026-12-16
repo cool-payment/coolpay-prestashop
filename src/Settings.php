@@ -252,6 +252,6 @@ final class Settings
             return true;
         }
 
-        return in_array(strtolower($match[2]), ['localhost', '127.0.0.1', '[::1]'], true);
+        return \CoolPay\Client::isLoopbackHost($match[2]);
     }
 }
