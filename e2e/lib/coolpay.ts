@@ -97,3 +97,11 @@ export async function resendCallback(context: BrowserContext, transactionId: str
   expect(response.ok(), `resend callback: HTTP ${response.status()}`).toBeTruthy();
   return (await response.json()) as ResendResult;
 }
+
+/** The delivery status of every callback message for a transaction ref today (succeeded, retrying, failed). */
+export async function callbackStatuses(context: BrowserContext, ref: string): Promise<string[]> {
+  const response = await context.request.get(`${DASHBOARD_API}/dashboard/callbacks?range=today&q=${encodeURIComponent(ref)}`, { headers: headers() });
+  expect(response.ok(), `callback history: HTTP ${response.status()}`).toBeTruthy();
+  const items = (await response.json()).items as { status: string; transaction: { ref: string | null } }[];
+  return items.filter((item) => item.transaction.ref === ref).map((item) => item.status);
+}

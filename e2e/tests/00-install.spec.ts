@@ -84,6 +84,7 @@ test('the module zip installs from the back office and connects to the CoolPay s
   expect(html).not.toContain(live.key);
   expect(html).not.toContain(live.secret);
   await page.evaluate(() => window.scrollTo(0, 0));
+  await page.waitForLoadState('networkidle');
   await page.screenshot({ path: shot('09-admin-settings.png') });
 
   const config = psJson<{ configured: boolean; mode: string; secrets: string[] }>(`

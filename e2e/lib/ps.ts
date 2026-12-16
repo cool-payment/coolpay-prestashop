@@ -1,4 +1,4 @@
-import { expect, type FrameLocator, type Page } from '@playwright/test';
+import { expect, type APIRequestContext, type FrameLocator, type Page } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { admin, adminDir, customer, PHP, SHOP_DIR, shot, SITE_URL } from './env';
@@ -21,6 +21,7 @@ export interface OrderInfo {
   history: number[];
   payments: { transaction_id: string; amount: number; payment_method: string }[];
   coolpay: Record<string, any> | null;
+  sessions: { session_id: string; mode: string; amount: number; expires_at: number; attempt: number; status: string }[];
   events: Record<string, any>[];
   states: { awaiting: number; paid: number; cancelled: number; error: number };
 }
@@ -39,6 +40,9 @@ export function order(id: number): OrderInfo {
     $history = array_map('intval', array_column(Db::getInstance()->executeS('SELECT id_order_state FROM ' . _DB_PREFIX_ . 'order_history WHERE id_order = ' . $id . ' ORDER BY id_order_history'), 'id_order_state'));
     $row = Db::getInstance()->getRow('SELECT * FROM ' . _DB_PREFIX_ . 'coolpay_order WHERE id_order = ' . $id, false);
     $events = Db::getInstance()->executeS('SELECT reference, status, event, amount, action, reason, source FROM ' . _DB_PREFIX_ . 'coolpay_event WHERE id_order = ' . $id . ' ORDER BY id_coolpay_event');
+    $sessions = array_map(static function ($s) {
+      return ['session_id' => $s['session_id'], 'mode' => $s['mode'], 'amount' => (int) $s['amount'], 'expires_at' => (int) $s['expires_at'], 'attempt' => (int) $s['attempt'], 'status' => $s['status']];
+    }, Db::getInstance()->executeS('SELECT * FROM ' . _DB_PREFIX_ . 'coolpay_session WHERE id_order = ' . $id . ' ORDER BY id_coolpay_session') ?: []);
     echo json_encode([
       'id' => (int) $o->id,
       'reference' => (string) $o->reference,
@@ -49,6 +53,7 @@ export function order(id: number): OrderInfo {
       'history' => $history,
       'payments' => $payments,
       'coolpay' => $row ?: null,
+      'sessions' => $sessions,
       'events' => $events ?: [],
       'states' => [
         'awaiting' => (int) Configuration::get('COOLPAY_OS_AWAITING'),
@@ -58,6 +63,70 @@ export function order(id: number): OrderInfo {
       ],
     ]);
   `);
+}
+
+/**
+ * Moves the stored end time of sessions of the order into the past (all of them, or the given ones), as if their
+ * payment time had run out. CoolPay itself still has them open; the status check then confirms there is no payment.
+ */
+export function ageSessions(id: number, sessionIds?: string[], secondsAgo = 7200): void {
+  psJson(`
+    $id = ${Number(id)};
+    $ids = json_decode(${JSON.stringify(JSON.stringify(sessionIds ?? null))}, true);
+    $past = time() - ${Number(secondsAgo)};
+    $db = Db::getInstance();
+    foreach ($db->executeS('SELECT session_id FROM ' . _DB_PREFIX_ . 'coolpay_session WHERE id_order = ' . $id) as $s) {
+      if ($ids === null || in_array($s['session_id'], $ids, true)) {
+        $db->update('coolpay_session', ['expires_at' => $past], 'id_order = ' . $id . " AND session_id = '" . pSQL($s['session_id']) . "'");
+        $db->update('coolpay_order', ['session_expires_at' => $past], 'id_order = ' . $id . " AND session_id = '" . pSQL($s['session_id']) . "'");
+      }
+    }
+    // Let the next status check run now (one check per order every 10 seconds).
+    $db->update('coolpay_order', ['last_checked_at' => null], 'id_order = ' . $id, 0, true);
+    echo json_encode(['ok' => true]);
+  `);
+}
+
+/** Lets the next status check of the order run now (one check per order every 10 seconds). */
+export function allowStatusCheck(id: number): void {
+  psJson(`Db::getInstance()->update('coolpay_order', ['last_checked_at' => null], 'id_order = ${Number(id)}', 0, true); echo json_encode(['ok' => true]);`);
+}
+
+/**
+ * Makes the shop refuse every callback (401), as a firewall that blocks CoolPay would: the sandbox callback secret
+ * is swapped for a random one. The real secret is kept inside the shop (never in the test output) and put back by
+ * unblockCallbacks(). CoolPay retries the refused callbacks with its backoff.
+ */
+export function blockCallbacks(): void {
+  psJson(`
+    if ((string) Configuration::getGlobalValue('COOLPAY_E2E_CALLBACK_SECRET_BACKUP') === '') {
+      Configuration::updateGlobalValue('COOLPAY_E2E_CALLBACK_SECRET_BACKUP', (string) Configuration::get('COOLPAY_TEST_CALLBACK_SECRET'));
+    }
+    Configuration::updateValue('COOLPAY_TEST_CALLBACK_SECRET', 'cp_test_whsec_' . bin2hex(random_bytes(18)));
+    echo json_encode(['ok' => true]);
+  `);
+}
+
+export function unblockCallbacks(): void {
+  psJson(`
+    $backup = (string) Configuration::getGlobalValue('COOLPAY_E2E_CALLBACK_SECRET_BACKUP');
+    if ($backup !== '') {
+      Configuration::updateValue('COOLPAY_TEST_CALLBACK_SECRET', $backup);
+      Configuration::deleteByName('COOLPAY_E2E_CALLBACK_SECRET_BACKUP');
+    }
+    echo json_encode(['ok' => $backup !== '']);
+  `);
+}
+
+export function cronToken(): string {
+  return psJson<{ t: string }>(`echo json_encode(['t' => (string) Configuration::get('COOLPAY_CRON_TOKEN')]);`).t;
+}
+
+/** Calls the status check cron URL, as the shop's cron job does. */
+export async function runCron(request: APIRequestContext): Promise<Record<string, number>> {
+  const res = await request.get(`/index.php?fc=module&module=coolpay&controller=status&cron=${cronToken()}`);
+  expect(res.status()).toBe(200);
+  return res.json();
 }
 
 /** Polls the database until the order is in the expected state. */
