@@ -17,8 +17,10 @@ namespace CoolPay\PrestaShop;
  * - a payment wins over failures: after a PAID reference, later FAILED/EXPIRED events change nothing;
  * - a late payment on a cancelled order still marks it paid;
  * - a second PAID reference on a paid order is a duplicate payment to refund by hand;
- * - the amount must equal the order total, otherwise the order is held for review;
- * - FAILED/EXPIRED only cancel an order that is still awaiting payment.
+ * - the order must be in rupiah and the amount must equal its total, otherwise the order is held for review;
+ * - `payment.failed` and `payment.expired` are about one BILL: the customer can still pick another method in the
+ *   same session, so they only add a staff note;
+ * - an order that still awaits payment is cancelled only when every one of its sessions has ended (status check).
  */
 final class DecisionEngine
 {
@@ -26,7 +28,7 @@ final class DecisionEngine
     {
     }
 
-    public static function decide(OrderSnapshot $order, PaymentEvent $event, ?string $mode, string $merchantCode = ''): Decision
+    public static function decide(OrderSnapshot $order, PaymentEvent $event, ?string $mode): Decision
     {
         // An order only changes for an event of the active mode (callbacks of the other mode share the URL).
         $eventMode = $event->sandbox === null ? null : ($event->sandbox ? Settings::MODE_SANDBOX : Settings::MODE_LIVE);
@@ -36,14 +38,6 @@ final class DecisionEngine
                 $event->reference,
                 $eventMode ?? '?',
                 $mode ?? '?'
-            ));
-        }
-        if ($merchantCode !== '' && $event->merchantCode !== null && !hash_equals($merchantCode, $event->merchantCode)) {
-            return new Decision(Decision::REJECT, 'merchant_mismatch', sprintf(
-                'CoolPay: callback %s diabaikan karena kode merchant %s tidak sama dengan kode di pengaturan (%s).',
-                $event->reference,
-                $event->merchantCode,
-                $merchantCode
             ));
         }
 
@@ -78,7 +72,19 @@ final class DecisionEngine
             return new Decision(Decision::IGNORE, 'already_paid');
         }
 
-        if ($event->amount === null || $event->amount !== $order->amount) {
+        if (!$order->isRupiah()) {
+            // CoolPay only takes rupiah: a payment for an order in another currency is never taken as its payment.
+            $changeState = in_array($order->state, [OrderSnapshot::STATE_AWAITING, OrderSnapshot::STATE_CANCELLED], true);
+
+            return new Decision(Decision::HOLD, 'currency_mismatch', sprintf(
+                'CoolPay: pembayaran %s (referensi %s) diterima untuk pesanan dalam mata uang %s, bukan rupiah. Pesanan ditahan untuk diperiksa.',
+                self::rupiah($event->amount),
+                $event->reference,
+                $order->currency !== '' ? $order->currency : '?'
+            ), $changeState);
+        }
+
+        if ($event->amount === null || $order->amount === null || $event->amount !== $order->amount) {
             $changeState = in_array($order->state, [OrderSnapshot::STATE_AWAITING, OrderSnapshot::STATE_CANCELLED], true);
 
             return new Decision(Decision::HOLD, 'amount_mismatch', sprintf(
@@ -118,16 +124,22 @@ final class DecisionEngine
         }
 
         if ($event->type === PaymentEvent::TYPE_SESSION_EXPIRED) {
-            $note = 'CoolPay: waktu pembayaran habis tanpa pembayaran. Pesanan dibatalkan.';
-        } else {
-            $note = sprintf(
-                'CoolPay: tagihan %s %s. Pesanan dibatalkan.',
-                $event->reference,
-                $event->type === PaymentEvent::TYPE_FAILED ? 'gagal dibayar' : 'kedaluwarsa'
+            return new Decision(
+                Decision::CANCEL,
+                'sessions_ended',
+                'CoolPay: semua sesi pembayaran pesanan ini berakhir tanpa pembayaran. Pesanan dibatalkan.'
             );
         }
 
-        return new Decision(Decision::CANCEL, $event->type === PaymentEvent::TYPE_FAILED ? 'failed' : 'expired', $note);
+        // One bill ended; the session goes on and the customer can choose another method.
+        $failed = $event->type === PaymentEvent::TYPE_FAILED;
+
+        return new Decision(Decision::NOTE, $failed ? 'bill_failed' : 'bill_expired', sprintf(
+            'CoolPay: tagihan %s%s %s. Pelanggan masih bisa membayar dengan metode lain sampai waktu pembayaran habis. Status pesanan tidak diubah.',
+            $event->reference,
+            $event->method !== null ? ' (' . $event->method . ')' : '',
+            $failed ? 'gagal dibayar' : 'kedaluwarsa'
+        ));
     }
 
     public static function rupiah(?int $amount): string

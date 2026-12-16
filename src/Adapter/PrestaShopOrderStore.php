@@ -10,8 +10,10 @@
 
 namespace CoolPay\PrestaShop\Adapter;
 
+use CoolPay\PrestaShop\CheckoutSession;
 use CoolPay\PrestaShop\OrderSnapshot;
 use CoolPay\PrestaShop\OrderStore;
+use CoolPay\PrestaShop\OrderUnavailableException;
 use CoolPay\PrestaShop\PaymentEvent;
 use CoolPay\Util\Money;
 
@@ -57,16 +59,32 @@ final class PrestaShopOrderStore implements OrderStore
         $row = $this->repository->findByOrderId($orderId);
         $order = new \Order($orderId);
         if ($row === null || !\Validate::isLoadedObject($order)) {
-            throw new \RuntimeException('CoolPay order ' . $orderId . ' not found.');
+            throw new OrderUnavailableException('the order no longer exists in PrestaShop.');
+        }
+        try {
+            $amount = self::groupTotal($order);
+        } catch (\InvalidArgumentException $e) {
+            $amount = null;
         }
 
         return new OrderSnapshot(
             $orderId,
             (string) $row['merchant_ref'],
             $this->stateOf((int) $order->current_state),
-            self::groupTotal($order),
-            $row['paid_reference'] !== null && $row['paid_reference'] !== '' ? (string) $row['paid_reference'] : null
+            $amount,
+            $row['paid_reference'] !== null && $row['paid_reference'] !== '' ? (string) $row['paid_reference'] : null,
+            self::currencyOf($order)
         );
+    }
+
+    public function sessions(int $orderId): array
+    {
+        return $this->repository->sessions($orderId);
+    }
+
+    public function setSessionStatus(int $orderId, string $sessionId, string $status): void
+    {
+        $this->repository->setSessionStatus($orderId, $sessionId, $status);
     }
 
     public function isProcessed(int $orderId, string $reference, string $status): bool
@@ -79,7 +97,7 @@ final class PrestaShopOrderStore implements OrderStore
         $this->repository->recordEvent($orderId, $event->reference, $event->status, $event->type, $event->amount, $event->method, $action, $reason, $event->source);
     }
 
-    public function markPaid(int $orderId, PaymentEvent $event): bool
+    public function markPaid(int $orderId, PaymentEvent $event, ?string $note): bool
     {
         if (!$this->repository->claimPayment($orderId, $event->reference, $event->method, $event->paidAt)) {
             return false;
@@ -91,6 +109,9 @@ final class PrestaShopOrderStore implements OrderStore
             }
         }
         $this->setTransactionId(new \Order($orderId), $event);
+        if ($note !== null) {
+            $this->addNote($orderId, $note);
+        }
 
         return true;
     }
@@ -100,27 +121,32 @@ final class PrestaShopOrderStore implements OrderStore
         return $this->repository->claimPayment($orderId, $event->reference, $event->method, $event->paidAt);
     }
 
-    public function hold(int $orderId, PaymentEvent $event, bool $changeState): void
+    public function hold(int $orderId, PaymentEvent $event, bool $changeState, ?string $note): void
     {
         $this->repository->setHoldReference($orderId, $event->reference);
-        if (!$changeState) {
-            return;
-        }
-        $errorState = (int) \Configuration::get('PS_OS_ERROR');
-        foreach (self::group(new \Order($orderId)) as $order) {
-            if ((int) $order->current_state !== $errorState) {
-                $order->setCurrentState($errorState);
+        if ($changeState) {
+            $errorState = (int) \Configuration::get('PS_OS_ERROR');
+            foreach (self::group(new \Order($orderId)) as $order) {
+                if ((int) $order->current_state !== $errorState) {
+                    $order->setCurrentState($errorState);
+                }
             }
+        }
+        if ($note !== null) {
+            $this->addNote($orderId, $note);
         }
     }
 
-    public function cancel(int $orderId): void
+    public function cancel(int $orderId, ?string $note): void
     {
         $cancelled = (int) \Configuration::get('PS_OS_CANCELED');
         foreach (self::group(new \Order($orderId)) as $order) {
             if ((int) $order->current_state === $this->awaitingStateId) {
                 $order->setCurrentState($cancelled);
             }
+        }
+        if ($note !== null) {
+            $this->addNote($orderId, $note);
         }
     }
 
@@ -174,6 +200,14 @@ final class PrestaShopOrderStore implements OrderStore
         ksort($orders);
 
         return array_values($orders);
+    }
+
+    /** ISO code of the order's own currency ('' when it cannot be loaded). */
+    public static function currencyOf(\Order $order): string
+    {
+        $currency = new \Currency((int) $order->id_currency);
+
+        return \Validate::isLoadedObject($currency) ? strtoupper((string) $currency->iso_code) : '';
     }
 
     /** Total of the group in whole rupiah. */

@@ -39,6 +39,9 @@ final class OrderData
     /** @var string */
     public $customerPhone;
 
+    /** @var string ISO code of the ORDER's own currency */
+    public $currency;
+
     /**
      * @param list<array{name: string, qty: int|float|string, price: int|float|string}> $lines
      */
@@ -50,7 +53,8 @@ final class OrderData
         array $lines,
         string $customerName = '',
         string $customerEmail = '',
-        string $customerPhone = ''
+        string $customerPhone = '',
+        string $currency = 'IDR'
     ) {
         $this->orderId = $orderId;
         $this->orderReference = $orderReference;
@@ -60,5 +64,6 @@ final class OrderData
         $this->customerName = $customerName;
         $this->customerEmail = $customerEmail;
         $this->customerPhone = $customerPhone;
+        $this->currency = strtoupper($currency);
     }
 }

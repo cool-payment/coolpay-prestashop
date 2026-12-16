@@ -13,6 +13,7 @@ if (!defined('_PS_VERSION_')) {
 }
 
 use CoolPay\PrestaShop\CallbackHandler;
+use CoolPay\PrestaShop\MerchantCode;
 use CoolPay\PrestaShop\PaymentEvent;
 
 /**
@@ -51,13 +52,26 @@ class CoolpayCallbackModuleFrontController extends ModuleFrontController
 
         list($status, $body) = $handler->handle($method, $rawBody, $signature);
 
-        // Learn the merchant code from the first verified callback when the merchant left it empty.
+        // The merchant code is learnt from the first verified callback of the active mode. Another code later is a
+        // configuration warning for the settings page; the event itself was applied (the signature proves it).
         $event = $handler->lastEvent();
-        if (
-            $status === 200 && $event instanceof PaymentEvent && $event->merchantCode !== null
-            && $settings->merchantCode() === '' && preg_match('/^[A-Za-z0-9-]{3,32}$/', $event->merchantCode) === 1
-        ) {
-            Configuration::updateValue(Coolpay::CONFIG_MERCHANT_CODE, $event->merchantCode);
+        if ($event instanceof PaymentEvent) {
+            $check = MerchantCode::compare($settings->merchantCode(), $event->merchantCode);
+            if ($check === MerchantCode::LEARN) {
+                Configuration::updateValue(Coolpay::CONFIG_MERCHANT_CODE, $event->merchantCode);
+            } elseif ($check === MerchantCode::MISMATCH) {
+                $module->logger()->warning(sprintf(
+                    'Callback %s carried merchant code %s, but this shop learnt %s. Applied anyway (valid signature); check the keys.',
+                    $event->reference,
+                    (string) $event->merchantCode,
+                    $settings->merchantCode()
+                ));
+                Configuration::updateValue(Coolpay::CONFIG_MERCHANT_CODE_NOTICE, json_encode([
+                    'code' => $event->merchantCode,
+                    'reference' => $event->reference,
+                    'at' => time(),
+                ]));
+            }
         }
 
         http_response_code($status);

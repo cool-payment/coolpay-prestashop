@@ -35,18 +35,27 @@ final class OrderSnapshot
     /** @var string */
     public $state;
 
-    /** @var int current order total in whole rupiah */
+    /** @var int|null current order total in whole rupiah; null when it is not a whole rupiah amount */
     public $amount;
 
     /** @var string|null CoolPay reference already recorded as the payment of this order */
     public $paidReference;
 
-    public function __construct(int $orderId, string $merchantRef, string $state, int $amount, ?string $paidReference)
+    /** @var string ISO code of the ORDER's own currency (CoolPay only takes IDR) */
+    public $currency;
+
+    public function __construct(int $orderId, string $merchantRef, string $state, ?int $amount, ?string $paidReference, string $currency = 'IDR')
     {
         $this->orderId = $orderId;
         $this->merchantRef = $merchantRef;
         $this->state = $state;
         $this->amount = $amount;
         $this->paidReference = $paidReference;
+        $this->currency = strtoupper($currency);
+    }
+
+    public function isRupiah(): bool
+    {
+        return $this->currency === 'IDR';
     }
 }

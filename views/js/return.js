@@ -68,7 +68,9 @@
           }
         })
         .catch(function () {
-          timer = window.setTimeout(tick, INTERVAL_MS * 2);
+          if (Date.now() - started < STOP_AFTER_MS) {
+            timer = window.setTimeout(tick, INTERVAL_MS * 2);
+          }
         });
     }
 

@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace CoolPay\PrestaShop\Tests\Unit;
 
 use CoolPay\PrestaShop\CallbackHandler;
+use CoolPay\PrestaShop\CheckoutSession;
 use CoolPay\PrestaShop\Logger;
+use CoolPay\PrestaShop\MerchantCode;
 use CoolPay\PrestaShop\OrderSnapshot;
 use CoolPay\PrestaShop\PaymentProcessor;
 use CoolPay\PrestaShop\Settings;
@@ -165,13 +167,24 @@ final class CallbackHandlerTest extends TestCase
         self::assertNotContains('cancel', $this->store->calls);
     }
 
-    public function testFailedBillCancelsTheAwaitingOrder(): void
+    public function testAFailedOrExpiredBillKeepsTheOrderAwaitingWithANote(): void
     {
-        [$status] = $this->post(self::body(['event' => 'payment.failed', 'status' => 'FAILED', 'paid_at' => null]));
-
+        // payment.failed / payment.expired end one bill; the customer can still pay in the same session.
+        [$status, $body] = $this->post(self::body(['event' => 'payment.failed', 'status' => 'FAILED', 'paid_at' => null]));
         self::assertSame(200, $status);
-        self::assertSame(OrderSnapshot::STATE_CANCELLED, $this->store->orders[21]['state']);
-        self::assertSame(['cancel'], $this->store->calls);
+        self::assertSame('applied', $body['result']);
+        [$status] = $this->post(self::body(['event' => 'payment.expired', 'status' => 'EXPIRED', 'reference' => 'TEST-0009', 'method' => 'QRIS', 'paid_at' => null]));
+        self::assertSame(200, $status);
+
+        self::assertSame(OrderSnapshot::STATE_AWAITING, $this->store->orders[21]['state']);
+        self::assertSame([], $this->store->calls);
+        self::assertStringContainsString('tagihan TEST-0007 (VA_BCA) gagal dibayar', $this->store->notes[21][0]);
+        self::assertStringContainsString('tagihan TEST-0009 (QRIS) kedaluwarsa', $this->store->notes[21][1]);
+
+        // A payment in the same session afterwards still marks the order paid.
+        [, $body] = $this->post(self::body(['reference' => 'TEST-0010']));
+        self::assertSame('applied', $body['result']);
+        self::assertSame(OrderSnapshot::STATE_PAID, $this->store->orders[21]['state']);
     }
 
     public function testSecondPaidReferenceIsFlaggedAsDoublePayment(): void
@@ -206,18 +219,43 @@ final class CallbackHandlerTest extends TestCase
         self::assertSame(OrderSnapshot::STATE_AWAITING, $this->store->orders[21]['state']);
         self::assertSame([], $this->store->calls);
         self::assertSame([], $this->store->events);
-        self::assertArrayNotHasKey(21, $this->store->notes);
+        self::assertArrayNotHasKey(21, $this->store->notes, 'no live session: log only');
         self::assertStringContainsString('the shop works in sandbox mode', end($this->logs)[1]);
+    }
+
+    public function testLivePaymentWhileTheShopIsInTestModeIsNotedOnAnOrderWithALiveSession(): void
+    {
+        $this->store->addSession(21, new CheckoutSession('live-session', 'live', 60000, time() + 3600));
+        $raw = self::body(['sandbox' => false, 'reference' => 'PAY-0001']);
+
+        [$status, $body] = $this->post($raw, Webhook::computeSignature($raw, self::LIVE_SECRET));
+        $this->post($raw, Webhook::computeSignature($raw, self::LIVE_SECRET));
+
+        self::assertSame(200, $status);
+        self::assertSame(['received' => true, 'result' => 'ignored'], $body);
+        self::assertSame(OrderSnapshot::STATE_AWAITING, $this->store->orders[21]['state']);
+        self::assertNull($this->store->orders[21]['paid_reference']);
+        self::assertSame([], $this->store->calls);
+        self::assertCount(1, $this->store->notes[21], 'one note per reference');
+        self::assertStringContainsString('pembayaran live PAY-0001 sebesar Rp 60.000 masuk, tetapi toko sedang dalam mode uji', $this->store->notes[21][0]);
+        // The PAID record stays free: once the shop is live, the same callback can still be applied.
+        self::assertArrayNotHasKey('21|PAY-0001|PAID', $this->store->events);
+        self::assertSame('note', $this->store->events['21|PAY-0001|LIVE_IGNORED']['action']);
+        [, $body] = $this->post($raw, Webhook::computeSignature($raw, self::LIVE_SECRET), $this->handler(null, '', 'live'));
+        self::assertSame('applied', $body['result']);
+        self::assertSame('PAY-0001', $this->store->orders[21]['paid_reference']);
     }
 
     public function testSandboxCallbackWhileTheShopIsLiveIsAnsweredAndIgnored(): void
     {
+        $this->store->addSession(21, new CheckoutSession('test-session', 'sandbox', 60000, time() + 3600));
         $raw = self::body();
         [$status, $body] = $this->post($raw, null, $this->handler(null, '', 'live'));
 
         self::assertSame(200, $status);
         self::assertSame('ignored', $body['result']);
         self::assertSame([], $this->store->calls);
+        self::assertArrayNotHasKey(21, $this->store->notes, 'sandbox callbacks in live mode: log only');
     }
 
     public function testLiveCallbackIsAppliedWhenTheShopIsLive(): void
@@ -255,15 +293,67 @@ final class CallbackHandlerTest extends TestCase
         self::assertSame(401, $status);
     }
 
-    public function testCallbackOfAnotherMerchantIsAnsweredButChangesNothing(): void
+    public function testAnotherMerchantCodeNeverDropsAVerifiedPayment(): void
     {
-        [$status, $body] = $this->post(self::body(), null, $this->handler(null, 'MRC-0000001'));
-        self::assertSame(200, $status);
-        self::assertSame('rejected', $body['result']);
+        $handler = $this->handler(null, 'MRC-0000001');
+        [$status, $body] = $this->post(self::body(), null, $handler);
 
-        self::assertSame(OrderSnapshot::STATE_AWAITING, $this->store->orders[21]['state']);
-        self::assertArrayNotHasKey(21, $this->store->notes);
-        self::assertSame([], $this->store->events, 'a rejected event can be processed again after the settings are fixed');
+        self::assertSame(200, $status);
+        self::assertSame('applied', $body['result']);
+        self::assertSame(OrderSnapshot::STATE_PAID, $this->store->orders[21]['state']);
+        // The platform compares the code of the verified event with the learnt one, to warn the admin.
+        self::assertSame(MerchantCode::MISMATCH, MerchantCode::compare('MRC-0000001', $handler->lastEvent()->merchantCode));
+    }
+
+    public function testMerchantCodeIsLearntThenCompared(): void
+    {
+        self::assertSame(MerchantCode::LEARN, MerchantCode::compare('', 'MRC-7606899'));
+        self::assertSame(MerchantCode::MATCH, MerchantCode::compare('MRC-7606899', 'MRC-7606899'));
+        self::assertSame(MerchantCode::MISMATCH, MerchantCode::compare('MRC-7606899', 'MRC-1111111'));
+        self::assertSame(MerchantCode::NONE, MerchantCode::compare('', null));
+        self::assertSame(MerchantCode::NONE, MerchantCode::compare('', '<script>'));
+    }
+
+    public function testVerifiedCallbackForADeletedOrderGets200(): void
+    {
+        // The order row is gone (deleted or purged): permanent, so no 5xx that CoolPay would retry for an hour.
+        $this->store->orders[21]['deleted'] = true;
+
+        [$status, $body] = $this->post(self::body());
+
+        self::assertSame(200, $status);
+        self::assertSame(['received' => true, 'result' => 'unknown_order'], $body);
+        self::assertSame([], $this->store->calls);
+        self::assertSame([], $this->store->events);
+        self::assertStringContainsString('no longer exists', end($this->logs)[1]);
+    }
+
+    public function testASecretWithWhitespaceInsideIsNeverUsedAndNeverThrows(): void
+    {
+        // The library throws for whitespace inside a secret; such a secret is filtered out (Webhook::secretMode()).
+        $broken = 'cp_live_whsec_qrstuvwxyz 0123456789abcd';
+        self::assertNull(Webhook::secretMode($broken));
+        $logger = new Logger(static function (): void {
+        }, false);
+        $store = $this->store;
+        $settings = new Settings(['sandbox' => 'cp_test_sk_' . str_repeat('k', 24)], ['sandbox' => self::SECRET], 'sandbox');
+        $handler = new CallbackHandler(static function () use ($store, $settings, $logger): PaymentProcessor {
+            return new PaymentProcessor($store, $settings, $logger);
+        }, ['sandbox' => self::SECRET, 'live' => $broken], 'sandbox', $logger);
+
+        [$status, $body] = $this->post(self::body(), null, $handler);
+        self::assertSame(200, $status);
+        self::assertSame('applied', $body['result']);
+
+        $raw = self::body(['sandbox' => false]);
+        self::assertSame(401, $handler->handle('POST', $raw, Webhook::computeSignature($raw, 'cp_live_whsec_qrstuvwxyz0123456789abcd'))[0]);
+
+        // Whitespace around a secret is fine (normalised by the library).
+        $padded = new CallbackHandler(static function () use ($store, $settings, $logger): PaymentProcessor {
+            return new PaymentProcessor($store, $settings, $logger);
+        }, ['sandbox' => ' ' . self::SECRET . "\n"], 'sandbox', $logger);
+        $raw = self::body(['reference' => 'TEST-0011']);
+        self::assertSame(200, $padded->handle('POST', $raw, Webhook::computeSignature($raw, self::SECRET))[0]);
     }
 
     public function testOtherEventsAreAcknowledged(): void
@@ -275,7 +365,7 @@ final class CallbackHandlerTest extends TestCase
         self::assertSame([], $this->store->calls);
     }
 
-    public function testProcessingErrorGets500SoCoolPayRetries(): void
+    public function testLockTimeoutGets500SoCoolPayRetries(): void
     {
         $this->store->lockAvailable = false;
 

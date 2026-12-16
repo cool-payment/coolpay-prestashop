@@ -118,17 +118,23 @@ final class SessionRequestTest extends TestCase
 
     public function testANewSessionAfterAStoredOneUsesTheNextAttempt(): void
     {
-        self::assertSame(1, SessionRequest::nextAttempt(null, 0), 'first session');
-        self::assertSame(2, SessionRequest::nextAttempt('s1', 1), 'the stored session ended or is about to');
-        self::assertSame(4, SessionRequest::nextAttempt('s3', 3));
+        self::assertSame(1, SessionRequest::nextAttempt(0), 'first session');
+        self::assertSame(2, SessionRequest::nextAttempt(1), 'the stored session ended or is about to');
+        self::assertSame(4, SessionRequest::nextAttempt(3), 'also after keys that gave no session: never restarts');
         // Abandoned checkout: the stored session has 10 minutes left, so it is not reused and the key changes.
         $now = 1_800_000_000;
         self::assertFalse(SessionRequest::canReuse('s1', 'tok', 60000, $now + 600, 60000, $now, 'sandbox', 'sandbox'));
-        self::assertNotSame(
-            SessionRequest::idempotencyKey('PS-12', 60000, 1),
-            SessionRequest::idempotencyKey('PS-12', 60000, SessionRequest::nextAttempt('s1', 1))
-        );
-        self::assertSame('PS-12-60000-2', SessionRequest::idempotencyKey('PS-12', 60000, SessionRequest::nextAttempt('s1', 1)));
+        self::assertSame('PS-12-60000-2', SessionRequest::idempotencyKey('PS-12', 60000, SessionRequest::nextAttempt(1)));
+    }
+
+    public function testAnOrderNotInRupiahNeverGetsASession(): void
+    {
+        // The ORDER's own currency counts, whatever the cart or store currency was.
+        $order = new OrderData(17, 'H', 50000, 0, [['name' => 'Kopi', 'qty' => 1, 'price' => 50000]], '', '', '', 'usd');
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('IDR only');
+        SessionRequest::params($order, $this->settings(), 'PS-17');
     }
 
     public function testOpenSessionIsReusedOnlyForTheSameAmountWithEnoughTimeLeft(): void

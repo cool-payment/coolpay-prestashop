@@ -77,7 +77,23 @@ final class SettingsAndLoggerTest extends TestCase
         self::assertSame(3600, $settings->sessionTtl());
         self::assertSame('PS-', $settings->prefix());
         self::assertSame('PS-42', $settings->merchantRef(42));
-        self::assertSame('42', self::settings('sandbox', true, [], 86400, '')->merchantRef(42), 'an empty prefix is allowed');
+    }
+
+    public function testThePrefixMustEndWithANonDigit(): void
+    {
+        // PS-1 + 23 would equal PS- + 123: two prefixes must never give the same merchant_ref.
+        foreach (['PS-', 'TOKO_', 'A', 'shop-b-'] as $prefix) {
+            self::assertSame(1, preg_match(Settings::PREFIX_PATTERN, $prefix), $prefix);
+            self::assertSame($prefix . '7', self::settings('sandbox', true, [], 86400, $prefix)->merchantRef(7));
+        }
+        foreach (['PS-1', '', '1', 'PS 1-', str_repeat('A', 21), 'PS-12-'] as $prefix) {
+            if ($prefix === 'PS-12-') {
+                self::assertSame(1, preg_match(Settings::PREFIX_PATTERN, $prefix), 'digits inside are fine');
+                continue;
+            }
+            self::assertSame(0, preg_match(Settings::PREFIX_PATTERN, $prefix), $prefix);
+            self::assertSame('PS-7', self::settings('sandbox', true, [], 86400, $prefix)->merchantRef(7), 'falls back to the default');
+        }
     }
 
     public function testSecretsAreMaskedForTheBackOffice(): void

@@ -12,9 +12,9 @@ use PHPUnit\Framework\TestCase;
 
 final class DecisionEngineTest extends TestCase
 {
-    private static function order(string $state = OrderSnapshot::STATE_AWAITING, ?string $paidReference = null, int $amount = 60000): OrderSnapshot
+    private static function order(string $state = OrderSnapshot::STATE_AWAITING, ?string $paidReference = null, ?int $amount = 60000, string $currency = 'IDR'): OrderSnapshot
     {
-        return new OrderSnapshot(7, 'PS-7', $state, $amount, $paidReference);
+        return new OrderSnapshot(7, 'PS-7', $state, $amount, $paidReference, $currency);
     }
 
     private static function paid(string $reference = 'TEST-0001', int $amount = 60000, ?bool $sandbox = true, ?string $merchantCode = 'MRC-1234567'): PaymentEvent
@@ -77,18 +77,30 @@ final class DecisionEngineTest extends TestCase
         self::assertSame(Decision::IGNORE, $decision->action);
     }
 
-    public function testFailureOrExpiryCancelsAnAwaitingOrder(): void
+    public function testAFailedOrExpiredBillOnlyAddsAStaffNote(): void
     {
+        // A bill ends, the session goes on: the customer can still choose another method (popup-checkout.md 7).
         $failed = DecisionEngine::decide(self::order(), self::failure(PaymentEvent::TYPE_FAILED), 'sandbox');
-        self::assertSame(Decision::CANCEL, $failed->action);
-        self::assertSame('CoolPay: tagihan TEST-0001 gagal dibayar. Pesanan dibatalkan.', $failed->note);
+        self::assertSame(Decision::NOTE, $failed->action);
+        self::assertSame('bill_failed', $failed->reason);
+        self::assertSame('CoolPay: tagihan TEST-0001 (VA_BCA) gagal dibayar. Pelanggan masih bisa membayar dengan metode lain sampai waktu pembayaran habis. Status pesanan tidak diubah.', $failed->note);
 
         $expired = DecisionEngine::decide(self::order(), self::failure(PaymentEvent::TYPE_EXPIRED), 'sandbox');
-        self::assertSame(Decision::CANCEL, $expired->action);
-        self::assertSame('CoolPay: tagihan TEST-0001 kedaluwarsa. Pesanan dibatalkan.', $expired->note);
+        self::assertSame(Decision::NOTE, $expired->action);
+        self::assertSame('bill_expired', $expired->reason);
+        self::assertSame('CoolPay: tagihan TEST-0001 (VA_BCA) kedaluwarsa. Pelanggan masih bisa membayar dengan metode lain sampai waktu pembayaran habis. Status pesanan tidak diubah.', $expired->note);
+    }
 
-        $session = DecisionEngine::decide(self::order(), self::failure(PaymentEvent::TYPE_SESSION_EXPIRED, 'session:abc'), 'sandbox');
-        self::assertSame(Decision::CANCEL, $session->action);
+    public function testTheEndOfEverySessionCancelsAnAwaitingOrder(): void
+    {
+        $event = PaymentEvent::sessionsEnded('PS-7', ['s-1', 's-2'], 'sandbox');
+        $decision = DecisionEngine::decide(self::order(), $event, 'sandbox');
+
+        self::assertSame(Decision::CANCEL, $decision->action);
+        self::assertSame('sessions_ended', $decision->reason);
+        self::assertSame('CoolPay: semua sesi pembayaran pesanan ini berakhir tanpa pembayaran. Pesanan dibatalkan.', $decision->note);
+        self::assertSame('sessions:s-2', $event->reference);
+        self::assertSame(['s-1', 's-2'], $event->sessionIds);
     }
 
     public function testFailureNeverTouchesAnOrderThatIsNotAwaitingPayment(): void
@@ -98,6 +110,20 @@ final class DecisionEngineTest extends TestCase
             self::assertSame(Decision::IGNORE, $decision->action, $state);
             self::assertSame('not_awaiting', $decision->reason, $state);
         }
+    }
+
+    public function testAPaymentForAnOrderNotInRupiahIsHeldNeverPaid(): void
+    {
+        $decision = DecisionEngine::decide(self::order(OrderSnapshot::STATE_AWAITING, null, 60000, 'usd'), self::paid('TEST-0008'), 'sandbox');
+
+        self::assertSame(Decision::HOLD, $decision->action);
+        self::assertSame('currency_mismatch', $decision->reason);
+        self::assertTrue($decision->changeState);
+        self::assertSame('CoolPay: pembayaran Rp 60.000 (referensi TEST-0008) diterima untuk pesanan dalam mata uang USD, bukan rupiah. Pesanan ditahan untuk diperiksa.', $decision->note);
+
+        // Also on a cancelled order (a late payment) and whatever the amount.
+        self::assertSame(Decision::HOLD, DecisionEngine::decide(self::order(OrderSnapshot::STATE_CANCELLED, null, 60000, 'EUR'), self::paid('TEST-0008'), 'sandbox')->action);
+        self::assertSame(Decision::HOLD, DecisionEngine::decide(self::order(OrderSnapshot::STATE_AWAITING, null, null, 'USD'), self::paid('TEST-0008'), 'sandbox')->action);
     }
 
     public function testAmountMismatchHoldsTheOrderForReview(): void
@@ -113,9 +139,10 @@ final class DecisionEngineTest extends TestCase
         self::assertSame(Decision::HOLD, $other->action);
         self::assertFalse($other->changeState);
 
-        // No amount at all is a mismatch too.
+        // No amount at all is a mismatch too, in the event or in the order (a total that is not whole rupiah).
         $missing = DecisionEngine::decide(self::order(), new PaymentEvent(PaymentEvent::TYPE_SUCCEEDED, 'TEST-0005', 'PAID', 'PS-7', null, true), 'sandbox');
         self::assertSame(Decision::HOLD, $missing->action);
+        self::assertSame(Decision::HOLD, DecisionEngine::decide(self::order(OrderSnapshot::STATE_AWAITING, null, null), self::paid(), 'sandbox')->action);
     }
 
     public function testLatePaymentOnACancelledOrderStillMarksItPaid(): void
@@ -157,16 +184,12 @@ final class DecisionEngineTest extends TestCase
         self::assertSame(Decision::REJECT, DecisionEngine::decide(self::order(), self::paid('TEST-0001', 60000, true), null)->action);
     }
 
-    public function testEventOfAnotherMerchantIsRejected(): void
+    public function testTheMerchantCodeNeverDropsAPayment(): void
     {
-        $decision = DecisionEngine::decide(self::order(), self::paid('TEST-0001', 60000, true, 'MRC-7654321'), 'sandbox', 'MRC-1234567');
+        // A verified signature proves the callback; the code in it is not judged here (see MerchantCode).
+        $decision = DecisionEngine::decide(self::order(), self::paid('TEST-0001', 60000, true, 'MRC-7654321'), 'sandbox');
 
-        self::assertSame(Decision::REJECT, $decision->action);
-        self::assertSame('merchant_mismatch', $decision->reason);
-
-        // No configured code (or none in the event, as from a status check): not judged.
-        self::assertSame(Decision::MARK_PAID, DecisionEngine::decide(self::order(), self::paid('TEST-0001', 60000, true, 'MRC-7654321'), 'sandbox', '')->action);
-        self::assertSame(Decision::MARK_PAID, DecisionEngine::decide(self::order(), self::paid('TEST-0001', 60000, true, null), 'sandbox', 'MRC-1234567')->action);
+        self::assertSame(Decision::MARK_PAID, $decision->action);
     }
 
     public function testRupiahFormat(): void

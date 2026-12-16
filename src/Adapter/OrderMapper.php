@@ -58,7 +58,8 @@ final class OrderMapper
             $lines,
             trim($customer->firstname . ' ' . $customer->lastname, " \t\n\r\0\x0B"),
             (string) $customer->email,
-            $phone
+            $phone,
+            PrestaShopOrderStore::currencyOf($order)
         );
     }
 

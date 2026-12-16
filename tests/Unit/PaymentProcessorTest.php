@@ -4,12 +4,12 @@ declare(strict_types=1);
 
 namespace CoolPay\PrestaShop\Tests\Unit;
 
+use CoolPay\PrestaShop\CheckoutSession;
 use CoolPay\PrestaShop\Logger;
 use CoolPay\PrestaShop\OrderSnapshot;
 use CoolPay\PrestaShop\PaymentEvent;
 use CoolPay\PrestaShop\PaymentProcessor;
 use CoolPay\PrestaShop\Settings;
-use CoolPay\PrestaShop\StatusChecker;
 use CoolPay\PrestaShop\Tests\Support\FakeOrderStore;
 use PHPUnit\Framework\TestCase;
 
@@ -87,73 +87,41 @@ final class PaymentProcessorTest extends TestCase
         $this->processor()->process(self::paid('TEST-0001'));
     }
 
-    public function testStatusCheckOfACompletedSessionMarksPaid(): void
+    public function testAResultFromASessionThatIsNotOneOfTheOrdersIsIgnored(): void
     {
-        $checker = new StatusChecker(static function (string $id): array {
-            return [
-                'id' => $id,
-                'status' => 'completed',
-                'mode' => 'sandbox',
-                'merchant_ref' => 'PS-31',
-                'amount' => 135000,
-                'payment' => ['reference' => 'TEST-0009', 'merchant_ref' => 'PS-31', 'status' => 'PAID', 'amount' => 135000, 'method' => 'QRIS', 'sandbox' => true],
-            ];
-        }, $this->processor());
+        $this->store->addSession(31, new CheckoutSession('sess-1', 'sandbox', 135000, time() + 3600));
+        $event = self::paid('TEST-0012', 135000, PaymentEvent::SOURCE_STATUS_CHECK);
+        $event->sessionIds = ['sess-of-another-order'];
 
-        $result = $checker->check('sess-1', 'PS-31');
-
-        self::assertSame('mark_paid', $result['action']);
-        self::assertSame('TEST-0009', $this->store->orders[31]['paid_reference']);
-        self::assertSame('status_check', PaymentEvent::SOURCE_STATUS_CHECK);
-    }
-
-    public function testStatusCheckOfAnOpenSessionChangesNothingEvenAfterAFailedBill(): void
-    {
-        $checker = new StatusChecker(static function (string $id): array {
-            return [
-                'id' => $id,
-                'status' => 'open',
-                'mode' => 'sandbox',
-                'merchant_ref' => 'PS-31',
-                'amount' => 135000,
-                'payment' => ['reference' => 'TEST-0010', 'status' => 'FAILED', 'amount' => 135000],
-            ];
-        }, $this->processor());
-
-        self::assertNull($checker->check('sess-1', 'PS-31'));
-        self::assertSame(OrderSnapshot::STATE_AWAITING, $this->store->orders[31]['state']);
-    }
-
-    public function testStatusCheckOfAnExpiredSessionCancels(): void
-    {
-        $checker = new StatusChecker(static function (string $id): array {
-            return ['id' => $id, 'status' => 'expired', 'mode' => 'sandbox', 'merchant_ref' => 'PS-31', 'amount' => 135000, 'payment' => null];
-        }, $this->processor());
-
-        $result = $checker->check('sess-1', 'PS-31');
-
-        self::assertSame('cancel', $result['action']);
-        self::assertSame(OrderSnapshot::STATE_CANCELLED, $this->store->orders[31]['state']);
-        self::assertArrayHasKey('31|session:sess-1|EXPIRED', $this->store->events);
-    }
-
-    public function testStatusCheckRefusesASessionOfAnotherOrder(): void
-    {
-        $checker = new StatusChecker(static function (string $id): array {
-            return ['id' => $id, 'status' => 'completed', 'mode' => 'sandbox', 'merchant_ref' => 'PS-99', 'amount' => 135000,
-                'payment' => ['reference' => 'TEST-0011', 'merchant_ref' => 'PS-99', 'status' => 'PAID', 'amount' => 135000]];
-        }, $this->processor());
-
-        $result = $checker->check('sess-1', 'PS-31');
+        $result = $this->processor()->process($event);
 
         self::assertSame('rejected', $result['result']);
+        self::assertSame('unknown_session', $result['reason']);
         self::assertNull($this->store->orders[31]['paid_reference']);
+        self::assertSame([], $this->store->events);
     }
 
-    public function testStatusCheckIsRateLimitedPerOrder(): void
+    public function testTheEndOfAllSessionsIsIgnoredWhenTheOrderGotANewSessionMeanwhile(): void
     {
-        self::assertTrue(StatusChecker::isDue(null, 1000));
-        self::assertFalse(StatusChecker::isDue(995, 1000));
-        self::assertTrue(StatusChecker::isDue(990, 1000));
+        $this->store->addSession(31, new CheckoutSession('sess-1', 'sandbox', 135000, time() - 7200));
+        $this->store->addSession(31, new CheckoutSession('sess-2', 'sandbox', 135000, time() + 86400));
+
+        $result = $this->processor()->process(PaymentEvent::sessionsEnded('PS-31', ['sess-1'], 'sandbox'));
+
+        self::assertSame('ignored', $result['result']);
+        self::assertSame('new_session', $result['reason']);
+        self::assertSame(OrderSnapshot::STATE_AWAITING, $this->store->orders[31]['state']);
+        self::assertSame([], $this->store->events, 'not recorded: a later check decides again');
+    }
+
+    public function testAnOrderThatCanNoLongerBeLoadedIsAPermanentConditionNotAnError(): void
+    {
+        $this->store->orders[31]['deleted'] = true;
+
+        $result = $this->processor()->process(self::paid('TEST-0013'));
+
+        self::assertSame('unknown_order', $result['result']);
+        self::assertSame('order_unavailable', $result['reason']);
+        self::assertSame(0, $this->store->locks, 'the lock is released');
     }
 }

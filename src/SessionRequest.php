@@ -32,9 +32,14 @@ final class SessionRequest
      * @param string $merchantRef the order's merchant_ref as stored when the order was created
      *
      * @return array<string, mixed> the request body
+     *
+     * @throws \InvalidArgumentException when the order is not in rupiah (CoolPay only takes IDR)
      */
     public static function params(OrderData $order, Settings $settings, string $merchantRef): array
     {
+        if ($order->currency !== 'IDR') {
+            throw new \InvalidArgumentException('CoolPay accepts orders in IDR only, this order is in ' . $order->currency . '.');
+        }
         $amount = $order->total;
         // A shipping fee larger than the total can only come from a discount on shipping; the
         // session then carries the whole amount as one line.
@@ -100,12 +105,13 @@ final class SessionRequest
     }
 
     /**
-     * The attempt number for a new session: 1 for the first one, the stored attempt + 1 once a session was stored
-     * (that session ended, is about to, or no longer fits), so the new request never reuses an old key.
+     * The attempt number for a new session: 1 for the first one, then the highest attempt used so far + 1 (whether
+     * it gave a session or its key was refused), so a new request never reuses an old key and the count never
+     * restarts.
      */
-    public static function nextAttempt(?string $storedSessionId, int $storedAttempt): int
+    public static function nextAttempt(int $storedAttempt): int
     {
-        return max(1, $storedAttempt + ($storedSessionId !== null && $storedSessionId !== '' ? 1 : 0));
+        return max(1, $storedAttempt + 1);
     }
 
     /** At least MIN_REMAINING_SECONDS left before the session ends. */

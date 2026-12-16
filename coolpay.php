@@ -29,6 +29,7 @@ use CoolPay\PrestaShop\Adapter\SessionService;
 use CoolPay\PrestaShop\Logger;
 use CoolPay\PrestaShop\OrderSnapshot;
 use CoolPay\PrestaShop\PaymentProcessor;
+use CoolPay\PrestaShop\SessionCreator;
 use CoolPay\PrestaShop\Settings;
 use CoolPay\PrestaShop\StatusChecker;
 use CoolPay\Util\Money;
@@ -49,6 +50,15 @@ class Coolpay extends PaymentModule
     public const CONFIG_DEBUG = 'COOLPAY_DEBUG';
     public const CONFIG_CRON_TOKEN = 'COOLPAY_CRON_TOKEN';
     public const CONFIG_OS_AWAITING = 'COOLPAY_OS_AWAITING';
+    /** Show CoolPay at checkout. Off hides it while callbacks, status pages, and the cron keep working. */
+    public const CONFIG_CHECKOUT_ENABLED = 'COOLPAY_CHECKOUT_ENABLED';
+    /** Unix time of the last cron status check. */
+    public const CONFIG_CRON_LAST_RUN = 'COOLPAY_CRON_LAST_RUN';
+    /** JSON {code, reference, at}: the last verified callback that carried another merchant code. */
+    public const CONFIG_MERCHANT_CODE_NOTICE = 'COOLPAY_MERCHANT_CODE_NOTICE';
+
+    /** The settings page warns when the cron has not run for longer than this. */
+    public const CRON_STALE_SECONDS = 3600;
 
     /** @var string[] Currencies the module accepts (declared: PHP 8.2 deprecates dynamic properties). */
     public $limited_currencies = ['IDR'];
@@ -67,6 +77,9 @@ class Coolpay extends PaymentModule
         self::CONFIG_PREFIX,
         self::CONFIG_DEBUG,
         self::CONFIG_CRON_TOKEN,
+        self::CONFIG_CHECKOUT_ENABLED,
+        self::CONFIG_CRON_LAST_RUN,
+        self::CONFIG_MERCHANT_CODE_NOTICE,
     ];
 
     /** Settings field names of the key pairs, by mode. */
@@ -102,7 +115,7 @@ class Coolpay extends PaymentModule
 
         $this->displayName = 'CoolPay';
         $this->description = $this->l('Accept QRIS and Virtual Account payments through the CoolPay payment popup.');
-        $this->confirmUninstall = $this->l('Uninstall CoolPay? Orders still awaiting payment will no longer be updated.');
+        $this->confirmUninstall = $this->l('Uninstall CoolPay? Orders still awaiting payment will no longer be updated. Disabling the module has the same effect. To hide CoolPay at checkout, turn off Active at checkout in the CoolPay settings instead.');
     }
 
     public function install()
@@ -195,6 +208,7 @@ class Coolpay extends PaymentModule
             self::CONFIG_PREFIX => Settings::DEFAULT_PREFIX,
             self::CONFIG_DEBUG => 0,
             self::CONFIG_METHODS => '[]',
+            self::CONFIG_CHECKOUT_ENABLED => 1,
         ];
         foreach ($defaults as $key => $value) {
             if (Configuration::get($key) === false) {
@@ -210,37 +224,60 @@ class Coolpay extends PaymentModule
 
     // ------------------------------------------------------------------ services
 
+    /** The settings of the shop of the current request. */
     public function settings(): Settings
     {
         if ($this->settingsCache === null) {
-            $methods = json_decode((string) Configuration::get(self::CONFIG_METHODS), true);
-            $this->settingsCache = new Settings(
-                [
-                    Settings::MODE_SANDBOX => (string) Configuration::get(self::CONFIG_TEST_SECRET_KEY),
-                    Settings::MODE_LIVE => (string) Configuration::get(self::CONFIG_LIVE_SECRET_KEY),
-                ],
-                [
-                    Settings::MODE_SANDBOX => (string) Configuration::get(self::CONFIG_TEST_CALLBACK_SECRET),
-                    Settings::MODE_LIVE => (string) Configuration::get(self::CONFIG_LIVE_CALLBACK_SECRET),
-                ],
-                (string) Configuration::get(self::CONFIG_MODE),
-                (string) Configuration::get(self::CONFIG_MERCHANT_CODE),
-                is_array($methods) ? $methods : [],
-                (int) (Configuration::get(self::CONFIG_SESSION_TTL) ?: Settings::DEFAULT_SESSION_TTL),
-                (string) (Configuration::get(self::CONFIG_PREFIX) !== false ? Configuration::get(self::CONFIG_PREFIX) : Settings::DEFAULT_PREFIX),
-                (bool) Configuration::get(self::CONFIG_DEBUG)
-            );
+            $this->settingsCache = $this->settingsForShop(null);
         }
 
         return $this->settingsCache;
     }
 
-    public function client(?string $secretKey = null): Client
+    /**
+     * The settings of one shop (multistore: every shop can have its own keys and mode), or of the current request
+     * when $shopId is null.
+     */
+    public function settingsForShop(?int $shopId): Settings
     {
-        return new Client($secretKey ?? $this->settings()->secretKey(), [
+        if ($shopId !== null && $this->settingsCache !== null && $shopId === (int) $this->context->shop->id) {
+            return $this->settingsCache;
+        }
+        $get = static function (string $key) use ($shopId) {
+            return $shopId === null ? Configuration::get($key) : Configuration::get($key, null, Shop::getGroupFromShop($shopId), $shopId);
+        };
+        $methods = json_decode((string) $get(self::CONFIG_METHODS), true);
+        $prefix = $get(self::CONFIG_PREFIX);
+
+        return new Settings(
+            [
+                Settings::MODE_SANDBOX => (string) $get(self::CONFIG_TEST_SECRET_KEY),
+                Settings::MODE_LIVE => (string) $get(self::CONFIG_LIVE_SECRET_KEY),
+            ],
+            [
+                Settings::MODE_SANDBOX => (string) $get(self::CONFIG_TEST_CALLBACK_SECRET),
+                Settings::MODE_LIVE => (string) $get(self::CONFIG_LIVE_CALLBACK_SECRET),
+            ],
+            (string) $get(self::CONFIG_MODE),
+            (string) $get(self::CONFIG_MERCHANT_CODE),
+            is_array($methods) ? $methods : [],
+            (int) ($get(self::CONFIG_SESSION_TTL) ?: Settings::DEFAULT_SESSION_TTL),
+            $prefix !== false ? (string) $prefix : Settings::DEFAULT_PREFIX,
+            (bool) $get(self::CONFIG_DEBUG)
+        );
+    }
+
+    /**
+     * A CoolPay client. $quickReads is for API reads made while a customer waits (status polling, payment page): no
+     * retries and a short timeout.
+     */
+    public function client(?string $secretKey = null, bool $quickReads = false, ?Settings $settings = null): Client
+    {
+        return new Client($secretKey ?? ($settings ?? $this->settings())->secretKey(), [
             'base_url' => Settings::apiBase(),
-            'timeout' => 20,
-            'connect_timeout' => 8,
+            'timeout' => $quickReads ? 5 : 20,
+            'connect_timeout' => $quickReads ? 3 : 8,
+            'max_retries' => $quickReads ? 0 : 2,
             'app_info' => [
                 'name' => 'CoolPay-PrestaShop',
                 'version' => $this->version,
@@ -267,23 +304,32 @@ class Coolpay extends PaymentModule
         return new PrestaShopOrderStore($this->repository(), $this->awaitingStateId(), $this->displayName);
     }
 
-    public function processor(): PaymentProcessor
+    public function processor(?Settings $settings = null): PaymentProcessor
     {
-        return new PaymentProcessor($this->orderStore(), $this->settings(), $this->logger());
+        return new PaymentProcessor($this->orderStore(), $settings ?? $this->settings(), $this->logger());
     }
 
-    public function statusChecker(): StatusChecker
+    /**
+     * @param bool $quickReads true while a customer waits for the answer (no retries, short timeout)
+     */
+    public function statusChecker(?Settings $settings = null, bool $quickReads = false): StatusChecker
     {
-        $client = $this->client();
+        $client = $this->client(null, $quickReads, $settings);
 
         return new StatusChecker(static function (string $sessionId) use ($client): array {
             return $client->checkoutSessions->retrieve($sessionId);
-        }, $this->processor());
+        }, $this->processor($settings), $this->orderStore(), $this->logger());
     }
 
-    public function sessionService(): SessionService
+    public function sessionService(?Settings $settings = null): SessionService
     {
-        return new SessionService($this->client(), $this->repository(), $this->settings(), $this->logger());
+        $settings = $settings ?? $this->settings();
+        $client = $this->client(null, false, $settings);
+        $creator = new SessionCreator(static function (array $params, string $key) use ($client): array {
+            return $client->checkoutSessions->create($params, ['idempotency_key' => $key]);
+        }, $this->logger());
+
+        return new SessionService($creator, $this->repository(), $settings, $this->logger(), $this->statusChecker($settings, true));
     }
 
     public function awaitingStateId(): int
@@ -293,10 +339,13 @@ class Coolpay extends PaymentModule
 
     // ------------------------------------------------------------------ checkout
 
-    /** IDR, Rp 10.000 to Rp 100.000.000, configured keys, and the module allowed for the currency. */
+    /**
+     * Shown at checkout: "Active at checkout" on, configured keys, IDR, Rp 10.000 to Rp 100.000.000, and the module
+     * allowed for the currency.
+     */
     public function isAvailableForCart(Cart $cart): bool
     {
-        if (!$this->active || !$this->settings()->isConfigured()) {
+        if (!$this->active || !Configuration::get(self::CONFIG_CHECKOUT_ENABLED) || !$this->settings()->isConfigured()) {
             return false;
         }
         $currency = new Currency((int) $cart->id_currency);
@@ -327,17 +376,32 @@ class Coolpay extends PaymentModule
         return false;
     }
 
-    /** Creates the CoolPay row of a new order (merchant_ref and amount). */
-    public function registerOrder(Order $order): void
+    /**
+     * Creates the CoolPay row of an order (merchant_ref and amount), or confirms the existing one. Idempotent.
+     *
+     * @return bool false (logged) when the order has no CoolPay row afterwards: its merchant_ref is taken by another
+     *              order, so a payment could never be matched to it
+     */
+    public function registerOrder(Order $order): bool
     {
         $first = PrestaShopOrderStore::group($order)[0];
-        $this->repository()->create(
+        $merchantRef = $this->settings()->merchantRef((int) $first->id);
+        $registered = $this->repository()->create(
             (int) $first->id,
             (int) $first->id_shop,
-            $this->settings()->merchantRef((int) $first->id),
+            $merchantRef,
             (string) $first->reference,
             PrestaShopOrderStore::groupTotal($first)
         );
+        if (!$registered) {
+            $this->logger()->error(sprintf(
+                'Order %d could not be registered for CoolPay: merchant_ref %s already belongs to another order. Check the order number prefix.',
+                (int) $first->id,
+                $merchantRef
+            ), (int) $first->id);
+        }
+
+        return $registered;
     }
 
     /**
@@ -540,8 +604,47 @@ class Coolpay extends PaymentModule
                 $this->modeLabel($settings->mode())
             ));
         }
+        if (!Configuration::get(self::CONFIG_CHECKOUT_ENABLED)) {
+            $output .= $this->displayInformation($this->l('CoolPay is hidden at checkout. Callbacks, payment status, and the cron keep working for orders that already await payment.'));
+        }
+        $output .= $this->cronWarning();
+        $output .= $this->merchantCodeWarning($settings);
 
         return $output . $this->renderForm();
+    }
+
+    /** A warning while the cron has never run, or not for more than an hour. */
+    private function cronWarning(): string
+    {
+        $lastRun = (int) Configuration::getGlobalValue(self::CONFIG_CRON_LAST_RUN);
+        if ($lastRun <= 0) {
+            return $this->displayWarning($this->l('The status check cron has not run yet. Set it up (see "Status check URL (cron)" below): without it, orders whose callback did not arrive stay unpaid, and unpaid orders are never cancelled.'));
+        }
+        if (time() - $lastRun > self::CRON_STALE_SECONDS) {
+            return $this->displayWarning(sprintf(
+                $this->l('The status check cron last ran at %s, more than an hour ago. Check the cron job of your server.'),
+                date('Y-m-d H:i:s', $lastRun)
+            ));
+        }
+
+        return '';
+    }
+
+    /** The notice left by a verified callback whose merchant code differs from the learnt one. */
+    private function merchantCodeWarning(Settings $settings): string
+    {
+        $notice = json_decode((string) Configuration::get(self::CONFIG_MERCHANT_CODE_NOTICE), true);
+        if (!is_array($notice) || !isset($notice['code'], $notice['reference'], $notice['at']) || $settings->merchantCode() === '') {
+            return '';
+        }
+
+        return $this->displayWarning(sprintf(
+            $this->l('Callback %s at %s carried merchant code %s, but this shop learnt merchant code %s. The payment was still applied, because the signature was valid. Check that this shop and the CoolPay account in the keys belong together; if you changed account, save the new keys again.'),
+            Tools::safeOutput((string) $notice['reference']),
+            date('Y-m-d H:i:s', (int) $notice['at']),
+            Tools::safeOutput((string) $notice['code']),
+            Tools::safeOutput($settings->merchantCode())
+        ));
     }
 
     private function modeLabel(string $mode): string
@@ -605,17 +708,13 @@ class Coolpay extends PaymentModule
             $errors[] = sprintf($this->l('Enter the secret key and the callback secret of %s before you switch to it.'), $this->modeLabel($mode));
         }
 
-        $merchantCode = trim((string) Tools::getValue(self::CONFIG_MERCHANT_CODE), " \t\n\r\0\x0B");
-        if ($merchantCode !== '' && preg_match('/^[A-Za-z0-9-]{3,32}$/', $merchantCode) !== 1) {
-            $errors[] = $this->l('The merchant code looks wrong. Copy it from the CoolPay Dashboard, for example MRC-1234567.');
-        }
         $ttlInput = trim((string) Tools::getValue(self::CONFIG_SESSION_TTL), " \t\n\r\0\x0B");
         if (preg_match('/^\d{1,6}$/', $ttlInput) !== 1 || (int) $ttlInput < Settings::MIN_SESSION_TTL || (int) $ttlInput > Settings::MAX_SESSION_TTL) {
             $errors[] = sprintf($this->l('The payment time limit must be %d to %d seconds.'), Settings::MIN_SESSION_TTL, Settings::MAX_SESSION_TTL);
         }
         $prefix = trim((string) Tools::getValue(self::CONFIG_PREFIX), " \t\n\r\0\x0B");
         if (preg_match(Settings::PREFIX_PATTERN, $prefix) !== 1) {
-            $errors[] = $this->l('The order number prefix may only use letters, digits, "-" and "_", at most 20 characters.');
+            $errors[] = $this->l('The order number prefix must be 1 to 20 letters, digits, "-" or "_", and must not end with a digit (for example PS-).');
         }
 
         if ($errors !== []) {
@@ -629,16 +728,17 @@ class Coolpay extends PaymentModule
                 $methods[] = $method['id'];
             }
         }
-        if ($changedKey && $merchantCode === (string) Configuration::get(self::CONFIG_MERCHANT_CODE)) {
+        if ($changedKey) {
             // Maybe another account: forget the merchant code learnt from earlier callbacks (learnt again).
-            $merchantCode = '';
+            Configuration::updateValue(self::CONFIG_MERCHANT_CODE, '');
+            Configuration::updateValue(self::CONFIG_MERCHANT_CODE_NOTICE, '');
         }
 
         foreach ($keys as $field => $value) {
             Configuration::updateValue($field, $value);
         }
         Configuration::updateValue(self::CONFIG_MODE, $mode);
-        Configuration::updateValue(self::CONFIG_MERCHANT_CODE, $merchantCode);
+        Configuration::updateValue(self::CONFIG_CHECKOUT_ENABLED, (int) (bool) Tools::getValue(self::CONFIG_CHECKOUT_ENABLED));
         Configuration::updateValue(self::CONFIG_METHODS, json_encode($methods));
         Configuration::updateValue(self::CONFIG_SESSION_TTL, (int) $ttlInput);
         Configuration::updateValue(self::CONFIG_PREFIX, $prefix);
@@ -751,6 +851,17 @@ class Coolpay extends PaymentModule
 
         $inputs = [
             [
+                'type' => 'switch',
+                'label' => $this->l('Active at checkout'),
+                'name' => self::CONFIG_CHECKOUT_ENABLED,
+                'is_bool' => true,
+                'values' => [
+                    ['id' => 'coolpay_checkout_on', 'value' => 1, 'label' => $this->l('Yes')],
+                    ['id' => 'coolpay_checkout_off', 'value' => 0, 'label' => $this->l('No')],
+                ],
+                'desc' => $this->l('Turn this off to hide CoolPay at checkout. Do not disable or uninstall the module for that while orders still await payment: a disabled module no longer receives callbacks, so those orders are never updated.'),
+            ],
+            [
                 'type' => 'select',
                 'label' => $this->l('Mode'),
                 'name' => self::CONFIG_MODE,
@@ -771,9 +882,10 @@ class Coolpay extends PaymentModule
             [
                 'type' => 'text',
                 'label' => $this->l('Merchant code'),
-                'name' => self::CONFIG_MERCHANT_CODE,
+                'name' => 'COOLPAY_MERCHANT_CODE_VIEW',
+                'readonly' => true,
                 'class' => 'fixed-width-xl',
-                'desc' => $this->l('Optional, for example MRC-1234567. Callbacks for another merchant code are ignored. Filled in automatically by the first valid callback.'),
+                'desc' => $this->l('Learnt from the first valid callback, for example MRC-1234567; empty until then. Shown to check that the keys belong to the right CoolPay account.'),
             ],
             [
                 'type' => 'checkbox',
@@ -796,7 +908,7 @@ class Coolpay extends PaymentModule
                 'label' => $this->l('Order number prefix'),
                 'name' => self::CONFIG_PREFIX,
                 'class' => 'fixed-width-md',
-                'desc' => $this->l('Sent to CoolPay before the order ID, for example PS-12. Use a different prefix for each shop on the same CoolPay account.'),
+                'desc' => $this->l('Sent to CoolPay before the order ID, for example PS-12. Must not end with a digit. One CoolPay account serves one shop: a second shop or a staging copy of this shop needs its own CoolPay account, or at least its own prefix.'),
             ],
             [
                 'type' => 'switch',
@@ -821,7 +933,7 @@ class Coolpay extends PaymentModule
                 'label' => $this->l('Status check URL (cron)'),
                 'name' => 'COOLPAY_CRON_URL_VIEW',
                 'readonly' => true,
-                'desc' => $this->l('Optional. If your server firewall blocks callbacks, call this URL every 5 minutes from a cron job. It checks orders from the last 48 hours that still await payment.'),
+                'desc' => $this->l('Required. Call this URL every 5 minutes from a cron job of your server. It checks orders from the last 48 hours that still await payment: it applies payments whose callback did not arrive, and cancels orders whose payment time has ended.'),
             ],
         ];
 
@@ -848,7 +960,8 @@ class Coolpay extends PaymentModule
             self::CONFIG_TEST_CALLBACK_SECRET => '',
             self::CONFIG_LIVE_SECRET_KEY => '',
             self::CONFIG_LIVE_CALLBACK_SECRET => '',
-            self::CONFIG_MERCHANT_CODE => $settings->merchantCode(),
+            self::CONFIG_CHECKOUT_ENABLED => (int) (bool) Configuration::get(self::CONFIG_CHECKOUT_ENABLED),
+            'COOLPAY_MERCHANT_CODE_VIEW' => $settings->merchantCode(),
             self::CONFIG_SESSION_TTL => $settings->sessionTtl(),
             self::CONFIG_PREFIX => $settings->prefix(),
             self::CONFIG_DEBUG => (int) $settings->debug(),

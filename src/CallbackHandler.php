@@ -20,8 +20,9 @@ use CoolPay\Webhook;
  * CoolPay sends the callbacks of both modes to the same URL, in one ordered queue per merchant, and retries a
  * refused callback for about an hour while holding every later one. So only real faults are refused:
  * 401 when no configured callback secret verifies the signature, 400 malformed body, 405 not POST,
- * 503 not configured, 500 processing error (CoolPay retries). Everything verified gets 200: callbacks of the
- * other mode and unknown orders are logged and ignored.
+ * 503 not configured, 500 lock timeout or database fault (CoolPay retries). Everything verified gets 200: callbacks
+ * of the other mode, unknown or deleted orders are logged and ignored (a live payment in test mode also gets a staff
+ * note on its order). No CoolPay API call is made here: the answer depends on stored data only.
  */
 final class CallbackHandler
 {
@@ -130,6 +131,16 @@ final class CallbackHandler
                 $mode,
                 $this->activeMode
             ));
+            if ($mode === Settings::MODE_LIVE && $event->isSuccess()) {
+                // Real money came in while the shop is in test mode: staff must see it on the order, not only in a
+                // log. Best effort: the answer stays 200 so the callback queue keeps moving.
+                $event->sandbox = false;
+                try {
+                    ($this->processorFactory)()->noteIgnoredLivePayment($event);
+                } catch (\Throwable $e) {
+                    $this->logger->error(sprintf('Live payment %s could not be noted: %s', $event->reference, $e->getMessage()));
+                }
+            }
 
             return [200, ['received' => true, 'result' => self::RESULT_IGNORED_MODE]];
         }

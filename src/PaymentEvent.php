@@ -18,7 +18,7 @@ final class PaymentEvent
     public const TYPE_SUCCEEDED = 'payment.succeeded';
     public const TYPE_FAILED = 'payment.failed';
     public const TYPE_EXPIRED = 'payment.expired';
-    /** Synthetic: the checkout session ended without a payment (status check only). */
+    /** Synthetic: every checkout session of the order ended without a payment (status check only). */
     public const TYPE_SESSION_EXPIRED = 'session.expired';
 
     public const SOURCE_CALLBACK = 'callback';
@@ -53,6 +53,12 @@ final class PaymentEvent
 
     /** @var string */
     public $source;
+
+    /**
+     * @var list<string> status check only: the session(s) this event was read from. The processor ignores the event
+     *                   when one of them is not a session of the order (checked under the order lock).
+     */
+    public $sessionIds = [];
 
     public function __construct(
         string $type,
@@ -100,49 +106,60 @@ final class PaymentEvent
     }
 
     /**
-     * From `GET /v1/checkout/sessions/{id}`: a paid bill, or the end of a session without payment.
-     * Null while the session is still open (a failed or expired bill can still be replaced by the
-     * customer in the popup, so only the session end cancels an order here).
+     * The paid bill of a session read with `GET /v1/checkout/sessions/{id}`, or null when it has none. A failed or
+     * expired bill is not an event here: the customer can still pay with another method until the session ends.
      *
      * @param array<string, mixed> $session
      */
     public static function fromSession(array $session): ?self
     {
         $payment = isset($session['payment']) && is_array($session['payment']) ? $session['payment'] : null;
+        if ($payment === null || strtoupper((string) ($payment['status'] ?? '')) !== 'PAID' || !isset($payment['reference'])) {
+            return null;
+        }
         $sandbox = isset($session['mode']) ? $session['mode'] === Settings::MODE_SANDBOX : null;
-        $merchantRef = self::stringOrNull($session['merchant_ref'] ?? null);
-
-        if ($payment !== null && strtoupper((string) ($payment['status'] ?? '')) === 'PAID' && isset($payment['reference'])) {
-            return new self(
-                self::TYPE_SUCCEEDED,
-                (string) $payment['reference'],
-                'PAID',
-                self::stringOrNull($payment['merchant_ref'] ?? null) ?? $merchantRef,
-                self::intOrNull($payment['amount'] ?? null),
-                isset($payment['sandbox']) && is_bool($payment['sandbox']) ? $payment['sandbox'] : $sandbox,
-                null,
-                self::stringOrNull($payment['method'] ?? null),
-                self::stringOrNull($payment['paid_at'] ?? null),
-                self::SOURCE_STATUS_CHECK
-            );
+        $event = new self(
+            self::TYPE_SUCCEEDED,
+            (string) $payment['reference'],
+            'PAID',
+            self::stringOrNull($payment['merchant_ref'] ?? null) ?? self::stringOrNull($session['merchant_ref'] ?? null),
+            self::intOrNull($payment['amount'] ?? null),
+            isset($payment['sandbox']) && is_bool($payment['sandbox']) ? $payment['sandbox'] : $sandbox,
+            null,
+            self::stringOrNull($payment['method'] ?? null),
+            self::stringOrNull($payment['paid_at'] ?? null),
+            self::SOURCE_STATUS_CHECK
+        );
+        if (isset($session['id']) && is_string($session['id'])) {
+            $event->sessionIds = [$session['id']];
         }
 
-        if (($session['status'] ?? null) === 'expired' && isset($session['id'])) {
-            return new self(
-                self::TYPE_SESSION_EXPIRED,
-                'session:' . (string) $session['id'],
-                'EXPIRED',
-                $merchantRef,
-                self::intOrNull($session['amount'] ?? null),
-                $sandbox,
-                null,
-                null,
-                null,
-                self::SOURCE_STATUS_CHECK
-            );
-        }
+        return $event;
+    }
 
-        return null;
+    /**
+     * Every session of the order ended without a payment: the status check confirmed it for each of them.
+     *
+     * @param list<string> $sessionIds every session of the order that was considered
+     */
+    public static function sessionsEnded(string $merchantRef, array $sessionIds, string $mode): self
+    {
+        $event = new self(
+            self::TYPE_SESSION_EXPIRED,
+            // One record per set of sessions: a session added later gives a new reference.
+            'sessions:' . (string) end($sessionIds),
+            'EXPIRED',
+            $merchantRef,
+            null,
+            $mode === Settings::MODE_SANDBOX,
+            null,
+            null,
+            null,
+            self::SOURCE_STATUS_CHECK
+        );
+        $event->sessionIds = array_values($sessionIds);
+
+        return $event;
     }
 
     public function isSuccess(): bool

@@ -10,13 +10,20 @@
 
 namespace CoolPay\PrestaShop\Adapter;
 
+use CoolPay\PrestaShop\CheckoutSession;
+
 /**
- * The module tables: one row per CoolPay order (session and payment) and one row per processed event.
+ * The module tables: one row per CoolPay order (its current session and payment), one row per checkout session the
+ * order ever had, and one row per processed event.
  */
 final class Repository
 {
     public const ORDER_TABLE = 'coolpay_order';
+    public const SESSION_TABLE = 'coolpay_session';
     public const EVENT_TABLE = 'coolpay_event';
+
+    /** Wait for the order lock at most this long: a callback must be answered within about 3 seconds. */
+    public const LOCK_TIMEOUT_SECONDS = 3;
 
     /** @var \Db */
     private $db;
@@ -56,6 +63,20 @@ final class Repository
                 UNIQUE KEY `coolpay_order_id_order` (`id_order`),
                 KEY `coolpay_order_date_add` (`date_add`)
             ) ENGINE=' . $engine . ' DEFAULT CHARSET=utf8mb4',
+            'CREATE TABLE IF NOT EXISTS `' . _DB_PREFIX_ . self::SESSION_TABLE . '` (
+                `id_coolpay_session` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+                `id_order` INT UNSIGNED NOT NULL,
+                `session_id` VARCHAR(64) NOT NULL,
+                `mode` VARCHAR(10) NOT NULL,
+                `amount` BIGINT UNSIGNED NOT NULL,
+                `expires_at` INT UNSIGNED NOT NULL,
+                `attempt` INT UNSIGNED NOT NULL DEFAULT 0,
+                `status` VARCHAR(16) NOT NULL DEFAULT \'open\',
+                `date_add` DATETIME NOT NULL,
+                `date_upd` DATETIME NOT NULL,
+                PRIMARY KEY (`id_coolpay_session`),
+                UNIQUE KEY `coolpay_session_order_session` (`id_order`, `session_id`)
+            ) ENGINE=' . $engine . ' DEFAULT CHARSET=utf8mb4',
             'CREATE TABLE IF NOT EXISTS `' . _DB_PREFIX_ . self::EVENT_TABLE . '` (
                 `id_coolpay_event` INT UNSIGNED NOT NULL AUTO_INCREMENT,
                 `id_order` INT UNSIGNED NOT NULL,
@@ -91,7 +112,13 @@ final class Repository
         return $id ? (int) $id : null;
     }
 
-    public function create(int $orderId, int $shopId, string $merchantRef, string $orderReference, int $amount): void
+    /**
+     * Creates the CoolPay row of an order, or confirms the one already there. Idempotent.
+     *
+     * @return bool false when no row for the order exists afterwards: its merchant_ref is already taken by another
+     *              order (for example after a prefix change), so CoolPay could never tell the two apart
+     */
+    public function create(int $orderId, int $shopId, string $merchantRef, string $orderReference, int $amount): bool
     {
         $now = date('Y-m-d H:i:s');
         $this->db->insert(self::ORDER_TABLE, [
@@ -104,6 +131,9 @@ final class Repository
             'date_add' => $now,
             'date_upd' => $now,
         ], false, true, \Db::INSERT_IGNORE);
+        $row = $this->findByOrderId($orderId);
+
+        return $row !== null && (string) $row['merchant_ref'] !== '';
     }
 
     public function updateAmount(int $orderId, int $amount): void
@@ -111,8 +141,13 @@ final class Repository
         $this->db->update(self::ORDER_TABLE, ['amount' => $amount, 'date_upd' => date('Y-m-d H:i:s')], '`id_order` = ' . (int) $orderId);
     }
 
+    /**
+     * Stores a new session: it joins the order's session list, and becomes the current one (the one the payment page
+     * reuses) unless a session of a later attempt is already current. Plain atomic statements, no lock needed.
+     */
     public function saveSession(int $orderId, string $sessionId, string $token, int $amount, int $expiresAt, int $attempt, string $mode): void
     {
+        $this->addSession($orderId, new CheckoutSession($sessionId, $mode, $amount, $expiresAt, $attempt));
         $this->db->update(self::ORDER_TABLE, [
             'session_id' => pSQL($sessionId),
             'session_token' => pSQL($token),
@@ -121,7 +156,70 @@ final class Repository
             'session_attempt' => $attempt,
             'session_mode' => pSQL($mode),
             'date_upd' => date('Y-m-d H:i:s'),
-        ], '`id_order` = ' . (int) $orderId);
+        ], '`id_order` = ' . (int) $orderId . ' AND `session_attempt` <= ' . (int) $attempt);
+    }
+
+    /** Remembers the highest attempt number used, also when its key gave no session. */
+    public function bumpAttempt(int $orderId, int $attempt): void
+    {
+        $this->db->execute('UPDATE `' . _DB_PREFIX_ . self::ORDER_TABLE . '` SET `session_attempt` = GREATEST(`session_attempt`, ' . (int) $attempt . ')
+            WHERE `id_order` = ' . (int) $orderId);
+    }
+
+    public function addSession(int $orderId, CheckoutSession $session): void
+    {
+        $now = date('Y-m-d H:i:s');
+        $this->db->insert(self::SESSION_TABLE, [
+            'id_order' => $orderId,
+            'session_id' => pSQL($session->id),
+            'mode' => pSQL($session->mode),
+            'amount' => $session->amount,
+            'expires_at' => $session->expiresAt,
+            'attempt' => $session->attempt,
+            'status' => pSQL($session->status),
+            'date_add' => $now,
+            'date_upd' => $now,
+        ], false, true, \Db::INSERT_IGNORE);
+    }
+
+    /**
+     * Every session of the order, oldest first. The current session of the order row is added to the list when it
+     * is missing there (rows written before the session list existed).
+     *
+     * @return list<CheckoutSession>
+     */
+    public function sessions(int $orderId): array
+    {
+        $order = $this->findByOrderId($orderId);
+        if ($order !== null && !empty($order['session_id']) && $order['session_expires_at'] !== null) {
+            $this->addSession($orderId, new CheckoutSession(
+                (string) $order['session_id'],
+                (string) $order['session_mode'],
+                (int) $order['session_amount'],
+                (int) $order['session_expires_at'],
+                (int) $order['session_attempt']
+            ));
+        }
+        $rows = $this->db->executeS('SELECT * FROM `' . _DB_PREFIX_ . self::SESSION_TABLE . '` WHERE `id_order` = ' . (int) $orderId
+            . ' ORDER BY `id_coolpay_session` ASC', true, false);
+        $sessions = [];
+        foreach (is_array($rows) ? $rows : [] as $row) {
+            $sessions[] = new CheckoutSession(
+                (string) $row['session_id'],
+                (string) $row['mode'],
+                (int) $row['amount'],
+                (int) $row['expires_at'],
+                (int) $row['attempt'],
+                (string) $row['status']
+            );
+        }
+
+        return $sessions;
+    }
+
+    public function setSessionStatus(int $orderId, string $sessionId, string $status): void
+    {
+        $this->db->update(self::SESSION_TABLE, ['status' => pSQL($status), 'date_upd' => date('Y-m-d H:i:s')], '`id_order` = ' . (int) $orderId . " AND `session_id` = '" . pSQL($sessionId) . "'");
     }
 
     /**
@@ -189,24 +287,30 @@ final class Repository
     }
 
     /**
-     * Orders still awaiting payment, created after $since, with a session to check.
+     * Orders of one shop still awaiting payment, created after $since, with a session of the active mode (the only
+     * mode the shop's key can read), least recently checked first. Filtering the mode here, not in the caller, keeps
+     * orders of the other mode from filling every batch.
      *
      * @return list<array<string, mixed>>
      */
-    public function awaitingForStatusCheck(int $awaitingStateId, string $since, int $limit): array
+    public function awaitingForStatusCheck(int $awaitingStateId, string $since, int $limit, string $mode, int $shopId): array
     {
         $rows = $this->db->executeS('SELECT c.* FROM `' . _DB_PREFIX_ . self::ORDER_TABLE . '` c
             INNER JOIN `' . _DB_PREFIX_ . 'orders` o ON o.`id_order` = c.`id_order`
-            WHERE o.`current_state` = ' . (int) $awaitingStateId . "
-              AND c.`paid_reference` IS NULL AND c.`session_id` IS NOT NULL
+            WHERE o.`current_state` = ' . (int) $awaitingStateId . '
+              AND c.`id_shop` = ' . (int) $shopId . "
+              AND c.`paid_reference` IS NULL
               AND c.`date_add` >= '" . pSQL($since) . "'
+              AND (c.`session_mode` = '" . pSQL($mode) . "' OR EXISTS (
+                SELECT 1 FROM `" . _DB_PREFIX_ . self::SESSION_TABLE . "` s
+                WHERE s.`id_order` = c.`id_order` AND s.`mode` = '" . pSQL($mode) . "'))
             ORDER BY c.`last_checked_at` IS NULL DESC, c.`last_checked_at` ASC
             LIMIT " . (int) $limit, true, false);
 
         return is_array($rows) ? $rows : [];
     }
 
-    public function lock(int $orderId, int $timeout = 10): bool
+    public function lock(int $orderId, int $timeout = self::LOCK_TIMEOUT_SECONDS): bool
     {
         return (string) $this->db->getValue("SELECT GET_LOCK('" . pSQL(self::lockName($orderId)) . "', " . (int) $timeout . ')', false) === '1';
     }

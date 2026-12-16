@@ -20,9 +20,11 @@ use CoolPay\PrestaShop\StatusChecker;
  * Payment status as JSON.
  *
  * - ?id_order=..&key=.. : one order, for the confirmation and payment pages. While the order awaits
- *   payment it also reads the checkout session from CoolPay (at most every 10 seconds per order).
- * - ?cron=<token> : re-checks every order of the last 48 hours that still awaits payment, for hosts
- *   whose firewall blocks callbacks.
+ *   payment it also reads its checkout sessions from CoolPay (at most every 10 seconds per order,
+ *   without retries: a customer is waiting).
+ * - ?cron=<token> : re-checks every order of the last 48 hours that still awaits payment, shop by
+ *   shop with each shop's own keys: applies payments whose callback did not arrive, and cancels
+ *   orders whose sessions have all ended. Required: it is the only way unpaid orders get cancelled.
  */
 class CoolpayStatusModuleFrontController extends ModuleFrontController
 {
@@ -58,21 +60,20 @@ class CoolpayStatusModuleFrontController extends ModuleFrontController
         }
 
         $state = $this->module->customerState($order);
-        if ($state['state'] === OrderSnapshot::STATE_AWAITING && $this->module->settings()->isConfigured()) {
+        $settings = $this->module->settingsForShop((int) $order->id_shop);
+        if (
+            $state['state'] === OrderSnapshot::STATE_AWAITING && $settings->isConfigured()
+            && $this->module->repository()->claimStatusCheck((int) $order->id, time(), StatusChecker::MIN_INTERVAL_SECONDS)
+        ) {
             $row = $this->module->repository()->findByOrderId((int) $order->id);
-            // Only sessions of the active mode are read (an order of the other mode is never marked paid).
-            if (
-                $row !== null && $row['session_id'] && $row['session_mode'] === $this->module->settings()->mode()
-                && $this->module->repository()->claimStatusCheck((int) $order->id, time(), StatusChecker::MIN_INTERVAL_SECONDS)
-            ) {
-                try {
-                    $this->module->statusChecker()->check((string) $row['session_id'], (string) $row['merchant_ref']);
-                    $state = $this->module->customerState($order);
-                } catch (CoolPayException $e) {
-                    $this->module->logger()->warning('Status check for order ' . $order->id . ' failed: ' . $e->getMessage(), (int) $order->id);
-                } catch (\RuntimeException $e) {
-                    $this->module->logger()->warning('Status check for order ' . $order->id . ' skipped: ' . $e->getMessage(), (int) $order->id);
-                }
+            try {
+                // Only sessions of the active mode are read (an order is never marked paid by the other mode).
+                $this->module->statusChecker($settings, true)->checkOrder((int) $order->id, (string) $row['merchant_ref'], $settings->mode(), time());
+                $state = $this->module->customerState($order);
+            } catch (CoolPayException $e) {
+                $this->module->logger()->warning('Status check for order ' . $order->id . ' failed: ' . $e->getMessage(), (int) $order->id);
+            } catch (\RuntimeException $e) {
+                $this->module->logger()->warning('Status check for order ' . $order->id . ' skipped: ' . $e->getMessage(), (int) $order->id);
             }
         }
 
@@ -84,35 +85,47 @@ class CoolpayStatusModuleFrontController extends ModuleFrontController
      */
     private function runCron(string $token): array
     {
-        $expected = (string) Configuration::get(Coolpay::CONFIG_CRON_TOKEN);
+        $expected = (string) Configuration::getGlobalValue(Coolpay::CONFIG_CRON_TOKEN);
         if ($expected === '' || !hash_equals($expected, $token)) {
             return [403, ['error' => 'forbidden']];
         }
-        if (!$this->module->settings()->isConfigured()) {
-            return [503, ['error' => 'not_configured']];
-        }
+        Configuration::updateGlobalValue(Coolpay::CONFIG_CRON_LAST_RUN, time());
 
         $repository = $this->module->repository();
-        $checker = $this->module->statusChecker();
         $since = date('Y-m-d H:i:s', time() - self::CRON_WINDOW_SECONDS);
         $summary = ['checked' => 0, 'changed' => 0, 'open' => 0, 'errors' => 0];
-        $mode = $this->module->settings()->mode();
-        foreach ($repository->awaitingForStatusCheck($this->module->awaitingStateId(), $since, self::CRON_BATCH) as $row) {
-            if ($row['session_mode'] !== $mode || !$repository->claimStatusCheck((int) $row['id_order'], time(), StatusChecker::MIN_INTERVAL_SECONDS)) {
+        $configured = 0;
+        $shopIds = Shop::isFeatureActive() ? array_map('intval', Shop::getShops(true, null, true)) : [(int) $this->context->shop->id];
+        foreach ($shopIds as $shopId) {
+            // Each shop with its own settings (keys, mode) and only its own orders.
+            $settings = $this->module->settingsForShop($shopId);
+            if (!$settings->isConfigured()) {
                 continue;
             }
-            ++$summary['checked'];
-            try {
-                $result = $checker->check((string) $row['session_id'], (string) $row['merchant_ref']);
-                if ($result === null) {
-                    ++$summary['open'];
-                } elseif ($result['result'] === 'applied') {
-                    ++$summary['changed'];
+            ++$configured;
+            $checker = $this->module->statusChecker($settings);
+            $mode = $settings->mode();
+            foreach ($repository->awaitingForStatusCheck($this->module->awaitingStateId(), $since, self::CRON_BATCH, $mode, $shopId) as $row) {
+                $orderId = (int) $row['id_order'];
+                if (!$repository->claimStatusCheck($orderId, time(), StatusChecker::MIN_INTERVAL_SECONDS)) {
+                    continue;
                 }
-            } catch (\Exception $e) {
-                ++$summary['errors'];
-                $this->module->logger()->warning('Cron status check for order ' . $row['id_order'] . ' failed: ' . $e->getMessage(), (int) $row['id_order']);
+                ++$summary['checked'];
+                try {
+                    $result = $checker->checkOrder($orderId, (string) $row['merchant_ref'], $mode, time());
+                    if ($result === null) {
+                        ++$summary['open'];
+                    } elseif ($result['result'] === 'applied') {
+                        ++$summary['changed'];
+                    }
+                } catch (\Exception $e) {
+                    ++$summary['errors'];
+                    $this->module->logger()->warning('Cron status check for order ' . $orderId . ' failed: ' . $e->getMessage(), $orderId);
+                }
             }
+        }
+        if ($configured === 0) {
+            return [503, ['error' => 'not_configured']];
         }
 
         return [200, $summary];

@@ -12,7 +12,12 @@
   'use strict';
 
   var POPUP_SELECTOR = 'iframe[title="Pembayaran CoolPay"]';
+  // The shop checks CoolPay at most every 10 seconds per order. After 15 minutes the page slows down to once a
+  // minute, and it stops after 2 hours (the customer can reload the page).
   var POLL_MS = 10000;
+  var SLOW_POLL_MS = 60000;
+  var SLOW_AFTER_MS = 900000;
+  var STOP_AFTER_MS = 7200000;
   var RELOAD_GUARD_KEY = 'coolpay-reload-';
 
   function ready(fn) {
@@ -119,8 +124,20 @@
       });
     }
 
+    var pollStarted = Date.now();
+    function schedulePoll() {
+      var waited = Date.now() - pollStarted;
+      if (paid || waited > STOP_AFTER_MS) {
+        return;
+      }
+      window.setTimeout(function () {
+        poll();
+        schedulePoll();
+      }, waited > SLOW_AFTER_MS ? SLOW_POLL_MS : POLL_MS);
+    }
+
     button.addEventListener('click', open);
-    window.setInterval(poll, POLL_MS);
+    schedulePoll();
     open();
   });
 })();

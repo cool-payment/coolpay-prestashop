@@ -23,7 +23,11 @@ final class Settings
     public const MAX_SESSION_TTL = 86400;
 
     public const DEFAULT_PREFIX = 'PS-';
-    public const PREFIX_PATTERN = '/^[A-Za-z0-9_-]{0,20}$/';
+    /**
+     * 1 to 20 letters, digits, "-" or "_", ending with a character that is not a digit, so two prefixes can never
+     * give the same merchant_ref (`PS-1` + `23` would equal `PS-` + `123`).
+     */
+    public const PREFIX_PATTERN = '/^[A-Za-z0-9_-]{0,19}[A-Za-z_-]$/';
 
     public const SECRET_KEY_PATTERN = '/^cp_(test|live)_sk_[A-Za-z0-9_-]{16,256}$/';
     public const CALLBACK_SECRET_PATTERN = '/^cp_(test|live)_whsec_[A-Za-z0-9_-]{8,256}$/';

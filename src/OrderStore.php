@@ -19,15 +19,29 @@ interface OrderStore
     public function findOrderId(string $merchantRef): ?int;
 
     /**
-     * Takes the per-order lock (serialises callbacks and status checks of one order).
-     * Returns false when the lock could not be taken in time.
+     * Takes the per-order lock (serialises callbacks and status checks of one order). Waits at most 3 seconds: a
+     * callback must be answered fast. Returns false when the lock could not be taken in time.
      */
     public function lock(int $orderId): bool;
 
     public function unlock(int $orderId): void;
 
-    /** Reads the order again; call it while holding the lock. */
+    /**
+     * Reads the order again; call it while holding the lock.
+     *
+     * @throws OrderUnavailableException when the order no longer exists (deleted, purged)
+     */
     public function snapshot(int $orderId): OrderSnapshot;
+
+    /**
+     * Every checkout session stored for the order, oldest first.
+     *
+     * @return list<CheckoutSession>
+     */
+    public function sessions(int $orderId): array;
+
+    /** Stores what CoolPay said about a session of the order (CheckoutSession::OPEN, COMPLETED, or EXPIRED). */
+    public function setSessionStatus(int $orderId, string $sessionId, string $status): void;
 
     /**
      * Whether this (reference, status) pair was already processed for the order. Per order, not global: CoolPay
@@ -39,19 +53,19 @@ interface OrderStore
     public function recordEvent(int $orderId, PaymentEvent $event, string $action, string $reason): void;
 
     /**
-     * Records $event->reference as the payment of the order and moves it to the paid state.
-     * Atomic: returns false (and changes nothing) when another reference is already recorded.
+     * Records $event->reference as the payment of the order and moves it to the paid state, with $note (if any) as a
+     * staff note. Atomic: returns false (and changes nothing) when another reference is already recorded.
      */
-    public function markPaid(int $orderId, PaymentEvent $event): bool;
+    public function markPaid(int $orderId, PaymentEvent $event, ?string $note): bool;
 
     /** Records the payment reference without changing the order state. Atomic like markPaid(). */
     public function recordPayment(int $orderId, PaymentEvent $event): bool;
 
-    /** Moves the order to the review state (payment error) when $changeState is true. */
-    public function hold(int $orderId, PaymentEvent $event, bool $changeState): void;
+    /** Moves the order to the review state (payment error) when $changeState is true; $note (if any) either way. */
+    public function hold(int $orderId, PaymentEvent $event, bool $changeState, ?string $note): void;
 
-    /** Cancels the order. */
-    public function cancel(int $orderId): void;
+    /** Cancels the order if it still awaits payment, with $note (if any). */
+    public function cancel(int $orderId, ?string $note): void;
 
     /** Adds a staff-only note to the order. */
     public function addNote(int $orderId, string $note): void;

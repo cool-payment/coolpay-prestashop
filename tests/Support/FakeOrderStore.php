@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace CoolPay\PrestaShop\Tests\Support;
 
+use CoolPay\PrestaShop\CheckoutSession;
 use CoolPay\PrestaShop\OrderSnapshot;
 use CoolPay\PrestaShop\OrderStore;
+use CoolPay\PrestaShop\OrderUnavailableException;
 use CoolPay\PrestaShop\PaymentEvent;
 
 /**
@@ -14,8 +16,11 @@ use CoolPay\PrestaShop\PaymentEvent;
  */
 final class FakeOrderStore implements OrderStore
 {
-    /** @var array<int, array{merchant_ref: string, state: string, amount: int, paid_reference: ?string, hold_reference: ?string}> */
+    /** @var array<int, array{merchant_ref: string, state: string, amount: ?int, paid_reference: ?string, hold_reference: ?string, currency: string, deleted: bool}> */
     public $orders = [];
+
+    /** @var array<int, list<CheckoutSession>> */
+    public $sessions = [];
 
     /** @var array<int, list<string>> */
     public $notes = [];
@@ -35,7 +40,7 @@ final class FakeOrderStore implements OrderStore
     /** @var callable|null runs inside markPaid() before the claim, to simulate a concurrent request */
     public $beforeClaim;
 
-    public function addOrder(int $orderId, string $merchantRef, int $amount, string $state = OrderSnapshot::STATE_AWAITING): void
+    public function addOrder(int $orderId, string $merchantRef, ?int $amount, string $state = OrderSnapshot::STATE_AWAITING, string $currency = 'IDR'): void
     {
         $this->orders[$orderId] = [
             'merchant_ref' => $merchantRef,
@@ -43,7 +48,14 @@ final class FakeOrderStore implements OrderStore
             'amount' => $amount,
             'paid_reference' => null,
             'hold_reference' => null,
+            'currency' => $currency,
+            'deleted' => false,
         ];
+    }
+
+    public function addSession(int $orderId, CheckoutSession $session): void
+    {
+        $this->sessions[$orderId][] = $session;
     }
 
     public function findOrderId(string $merchantRef): ?int
@@ -75,8 +87,26 @@ final class FakeOrderStore implements OrderStore
     public function snapshot(int $orderId): OrderSnapshot
     {
         $order = $this->orders[$orderId];
+        if ($order['deleted']) {
+            throw new OrderUnavailableException('the order no longer exists.');
+        }
 
-        return new OrderSnapshot($orderId, $order['merchant_ref'], $order['state'], $order['amount'], $order['paid_reference']);
+        return new OrderSnapshot($orderId, $order['merchant_ref'], $order['state'], $order['amount'], $order['paid_reference'], $order['currency']);
+    }
+
+    public function sessions(int $orderId): array
+    {
+        return $this->sessions[$orderId] ?? [];
+    }
+
+    public function setSessionStatus(int $orderId, string $sessionId, string $status): void
+    {
+        foreach ($this->sessions[$orderId] ?? [] as $session) {
+            if ($session->id === $sessionId) {
+                $session->status = $status;
+            }
+        }
+        $this->calls[] = 'session:' . $sessionId . ':' . $status;
     }
 
     public function isProcessed(int $orderId, string $reference, string $status): bool
@@ -89,7 +119,7 @@ final class FakeOrderStore implements OrderStore
         $this->events[$orderId . '|' . $event->reference . '|' . $event->status] = ['order_id' => $orderId, 'action' => $action, 'reason' => $reason];
     }
 
-    public function markPaid(int $orderId, PaymentEvent $event): bool
+    public function markPaid(int $orderId, PaymentEvent $event, ?string $note): bool
     {
         if ($this->beforeClaim !== null) {
             ($this->beforeClaim)($this);
@@ -99,6 +129,9 @@ final class FakeOrderStore implements OrderStore
         }
         $this->orders[$orderId]['state'] = OrderSnapshot::STATE_PAID;
         $this->calls[] = 'markPaid:' . $event->reference;
+        if ($note !== null) {
+            $this->addNote($orderId, $note);
+        }
 
         return true;
     }
@@ -110,19 +143,27 @@ final class FakeOrderStore implements OrderStore
         return $this->claim($orderId, $event->reference);
     }
 
-    public function hold(int $orderId, PaymentEvent $event, bool $changeState): void
+    public function hold(int $orderId, PaymentEvent $event, bool $changeState, ?string $note): void
     {
         $this->orders[$orderId]['hold_reference'] = $event->reference;
         if ($changeState) {
             $this->orders[$orderId]['state'] = OrderSnapshot::STATE_HOLD;
         }
         $this->calls[] = 'hold:' . $event->reference . ($changeState ? '' : ':note-only');
+        if ($note !== null) {
+            $this->addNote($orderId, $note);
+        }
     }
 
-    public function cancel(int $orderId): void
+    public function cancel(int $orderId, ?string $note): void
     {
-        $this->orders[$orderId]['state'] = OrderSnapshot::STATE_CANCELLED;
-        $this->calls[] = 'cancel';
+        if ($this->orders[$orderId]['state'] === OrderSnapshot::STATE_AWAITING) {
+            $this->orders[$orderId]['state'] = OrderSnapshot::STATE_CANCELLED;
+            $this->calls[] = 'cancel';
+        }
+        if ($note !== null) {
+            $this->addNote($orderId, $note);
+        }
     }
 
     public function addNote(int $orderId, string $note): void

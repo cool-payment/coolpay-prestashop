@@ -53,12 +53,17 @@ class CoolpayPayModuleFrontController extends ModuleFrontController
             Tools::redirect($this->module->confirmationUrl($order));
         }
 
+        $settings = $this->module->settingsForShop((int) $order->id_shop);
         if ($state['state'] === OrderSnapshot::STATE_AWAITING) {
-            if (!$this->module->settings()->isConfigured()) {
+            if (!$settings->isConfigured()) {
                 $this->view['coolpay_error'] = $this->module->l('Payment is not available right now. Please contact the store.', 'pay');
             } else {
                 try {
-                    $session = $this->module->sessionService()->ensure($order);
+                    $session = $this->module->sessionService($settings)->ensure($order);
+                    if ($session === null) {
+                        // A stored session was paid meanwhile (its callback had not arrived yet).
+                        Tools::redirect($this->module->confirmationUrl($order));
+                    }
                     $this->view['coolpay_token'] = $session['token'];
                 } catch (CoolPayException $e) {
                     $this->module->logger()->error('Checkout session for order ' . $order->id . ' failed: ' . $e->getMessage(), (int) $order->id);
@@ -66,6 +71,9 @@ class CoolpayPayModuleFrontController extends ModuleFrontController
                 } catch (\InvalidArgumentException $e) {
                     $this->module->logger()->error('Checkout session for order ' . $order->id . ' refused: ' . $e->getMessage(), (int) $order->id);
                     $this->view['coolpay_error'] = $this->module->l('This order cannot be paid with CoolPay. Please contact the store.', 'pay');
+                } catch (\RuntimeException $e) {
+                    $this->module->logger()->error('Checkout session for order ' . $order->id . ' failed: ' . $e->getMessage(), (int) $order->id);
+                    $this->view['coolpay_error'] = $this->module->l('The payment could not be opened. Please try again in a moment.', 'pay');
                 }
             }
         }
