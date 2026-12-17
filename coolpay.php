@@ -606,8 +606,8 @@ class Coolpay extends PaymentModule
         // HelperForm always posts a hidden submitCoolpaySettings field, so the test button is checked first.
         if (Tools::isSubmit('submitCoolpayTest')) {
             $output .= $this->testConnection();
-        } elseif (Tools::isSubmit('submitCoolpayShopMoved')) {
-            $output .= $this->confirmShopMoved();
+        } elseif (Tools::isSubmit('submitCoolpayShopChecked')) {
+            $output .= $this->confirmShopAddress();
         } elseif (Tools::isSubmit('submitCoolpaySettings')) {
             $output .= $this->saveSettings();
         }
@@ -692,8 +692,9 @@ class Coolpay extends PaymentModule
     /**
      * A warning when this shop runs at another address than where its first checkout session was made: a staging
      * copy or clone shares the order number prefix and keys of the original, so its order numbers can collide in the
-     * same CoolPay account. Only the explicit confirmation under the warning records the current address; saving the
-     * settings does not (a copy that saves any setting would silence it).
+     * same CoolPay account. Only the explicit confirmation under the warning ("checked": the copy now has its own
+     * prefix or CoolPay account, or the shop really moved) records the current address; saving the settings does not
+     * (a copy that saves any setting would silence it).
      */
     private function shopCopyWarning(): string
     {
@@ -705,20 +706,22 @@ class Coolpay extends PaymentModule
         $action = AdminController::$currentIndex . '&configure=' . $this->name . '&token=' . Tools::getAdminTokenLite('AdminModules');
 
         return $this->displayWarning(sprintf(
-            $this->l('This shop now runs at %s, but its first CoolPay checkout session was made at %s. If this is a copy of the shop (staging, test, or a clone), it shares the order number prefix and the keys of the original shop, so its order numbers can collide with those of the original in the same CoolPay account: give this copy its own order number prefix or its own CoolPay account. Saving the settings does not remove this warning. If the shop has really moved, confirm it with the button below.'),
+            $this->l('This shop now runs at %s, but its first CoolPay checkout session was made at %s. If this is a copy of the shop (staging, test, or a clone), it shares the order number prefix and the keys of the original shop, so its order numbers can collide with those of the original in the same CoolPay account: give this copy its own order number prefix or its own CoolPay account. Saving the settings does not remove this warning.'),
             Tools::safeOutput($current),
             Tools::safeOutput($recorded)
-        ) . '<form method="post" action="' . Tools::safeOutput($action) . '" class="coolpay-shop-moved" style="margin-top:10px">'
+        ) . '<form method="post" action="' . Tools::safeOutput($action) . '" class="coolpay-shop-checked" style="margin-top:10px">'
+            . '<p>' . $this->l('Press this once this copy uses its own order number prefix or CoolPay account, or when the shop really moved to this address.') . '</p>'
             . '<input type="hidden" name="COOLPAY_SHOP_URL_SHOWN" value="' . Tools::safeOutput($current) . '">'
-            . '<button type="submit" name="submitCoolpayShopMoved" value="1" class="btn btn-default">'
-            . $this->l('This shop has really moved to this address; it is not a copy') . '</button></form>');
+            . '<button type="submit" name="submitCoolpayShopChecked" value="1" class="btn btn-default">'
+            . $this->l('Mark as checked') . '</button></form>');
     }
 
     /**
-     * The admin confirms that the shop moved: the address shown in the warning becomes the recorded one. A shown
-     * address that is no longer the current one (another domain of the shop) records nothing.
+     * The admin marks the warning as checked (this copy now has its own prefix or CoolPay account, or the shop really
+     * moved): the address shown in the warning becomes the recorded one. A shown address that is no longer the
+     * current one (another domain of the shop) records nothing.
      */
-    private function confirmShopMoved(): string
+    private function confirmShopAddress(): string
     {
         $current = $this->currentShopUrl();
         if (!hash_equals($current, (string) Tools::getValue('COOLPAY_SHOP_URL_SHOWN'))) {
