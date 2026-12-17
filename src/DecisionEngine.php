@@ -17,6 +17,8 @@ namespace CoolPay\PrestaShop;
  * - a payment wins over failures: after a PAID reference, later FAILED/EXPIRED events change nothing;
  * - a late payment on a cancelled order still marks it paid;
  * - a second PAID reference on a paid order is a duplicate payment to refund by hand;
+ * - a payment counts as recorded only once the order is really paid: when its reference is claimed but the order (or
+ *   another order of its group) still awaits payment, the same payment finishes the job;
  * - the order must be in rupiah and the amount must equal its total, otherwise the order is held for review;
  * - `payment.failed` and `payment.expired` are about one BILL: the customer can still pick another method in the
  *   same session, so they only add a staff note;
@@ -54,6 +56,12 @@ final class DecisionEngine
     private static function onSuccess(OrderSnapshot $order, PaymentEvent $event): Decision
     {
         $repairable = [OrderSnapshot::STATE_AWAITING, OrderSnapshot::STATE_CANCELLED, OrderSnapshot::STATE_HOLD];
+        $paid = sprintf(
+            'referensi %s%s, %s.',
+            $event->reference,
+            $event->method !== null ? ', metode ' . $event->method : '',
+            self::rupiah($event->amount)
+        );
 
         if ($order->paidReference !== null && $order->paidReference !== $event->reference) {
             return new Decision(Decision::DOUBLE_PAYMENT, 'double_payment', sprintf(
@@ -64,9 +72,10 @@ final class DecisionEngine
             ));
         }
         if ($order->paidReference === $event->reference) {
-            // Already recorded; only repair an order whose state change did not finish.
-            if (in_array($order->state, $repairable, true)) {
-                return new Decision(Decision::MARK_PAID, 'repair_paid', null);
+            // Claimed, but the platform's own "mark paid" step did not finish (a database fault, or another module
+            // failing in it, after the claim): finish it now. Its note was not written either (it comes last).
+            if (in_array($order->state, $repairable, true) || $order->groupAwaiting) {
+                return new Decision(Decision::MARK_PAID, 'repair_paid', 'CoolPay: pembayaran diterima, ' . $paid);
             }
 
             return new Decision(Decision::IGNORE, 'already_paid');
@@ -95,12 +104,6 @@ final class DecisionEngine
             ), $changeState);
         }
 
-        $paid = sprintf(
-            'referensi %s%s, %s.',
-            $event->reference,
-            $event->method !== null ? ', metode ' . $event->method : '',
-            self::rupiah($event->amount)
-        );
         if ($order->state === OrderSnapshot::STATE_AWAITING) {
             return new Decision(Decision::MARK_PAID, 'paid', 'CoolPay: pembayaran diterima, ' . $paid);
         }

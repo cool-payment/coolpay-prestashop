@@ -21,6 +21,10 @@ use CoolPay\Exception\CoolPayException;
  * is cancelled only when all its sessions have ended, none of them is completed, and none could not be read. The
  * CoolPay reads happen before the order lock is taken; the processor checks under the lock that each result comes
  * from a session of the order, and marks a session completed only after its payment is recorded.
+ *
+ * Real money is never cancelled on an assumption: a live session that the shop cannot read (it runs in test mode)
+ * never counts as ended by its clock, and a session read as expired counts only once its own end time (plus the
+ * clock grace) has passed, because CoolPay turns an expired session into completed when a payment lands late.
  */
 final class StatusChecker
 {
@@ -56,8 +60,9 @@ final class StatusChecker
     /**
      * Reads every session of the order in the active mode whose final status is not known yet (the key of the other
      * mode cannot read its sessions), applies a payment found on any of them, and cancels the order when every known
-     * session has ended: read as expired, or read as unpaid after its own `expires_at` passed; a session of the other
-     * mode counts as ended once its `expires_at` passed.
+     * session has ended: read as expired or as unpaid, in both cases after its own `expires_at` (plus the clock
+     * grace) passed. A sandbox session of a shop in live mode counts as ended once its `expires_at` passed; a live
+     * session of a shop in test mode never does (the order waits until the shop is back in live mode and reads it).
      *
      * @param bool $mayCancel false on the payment page, which is about to give the customer a new session
      *
@@ -109,13 +114,15 @@ final class StatusChecker
             }
 
             $status = $data['status'] ?? null;
-            if ($status === CheckoutSession::EXPIRED) {
-                $this->store->setSessionStatus($orderId, $session->id, CheckoutSession::EXPIRED);
-                $endedNow[] = $session->id;
-            } elseif ($status === CheckoutSession::OPEN && $session->hasPassed($now)) {
-                // CoolPay shows no payment, and the session's own end time has passed.
+            if (($status === CheckoutSession::EXPIRED || $status === CheckoutSession::OPEN) && $session->hasPassed($now)) {
+                // CoolPay shows no payment, and the session's own end time (plus the clock grace) has passed.
+                if ($status === CheckoutSession::EXPIRED) {
+                    $this->store->setSessionStatus($orderId, $session->id, CheckoutSession::EXPIRED);
+                }
                 $endedNow[] = $session->id;
             } elseif ($status !== CheckoutSession::OPEN) {
+                // Expired before its own end time (a late payment can still turn it into completed), completed
+                // without a payment, or a status this module does not know: read again by the next check.
                 ++$unsure;
             }
         }
@@ -128,10 +135,20 @@ final class StatusChecker
                 // A completed session means a payment: never cancel such an order automatically.
                 return null;
             }
-            $ended = $session->status === CheckoutSession::EXPIRED
-                || in_array($session->id, $endedNow, true)
-                || ($session->mode !== $mode && $session->hasPassed($now));
-            if (!$ended) {
+            if ($session->status === CheckoutSession::EXPIRED || in_array($session->id, $endedNow, true)) {
+                continue;
+            }
+            if ($session->mode === $mode) {
+                return null;
+            }
+            if ($session->mode === Settings::MODE_LIVE) {
+                // The test-mode key cannot read a live session, and it may hold real money: it never ends by its
+                // clock. The order is settled when the shop is back in live mode and the session can be read.
+                $this->logger->info(sprintf('Order %d is not cancelled: live session %s cannot be read in test mode.', $orderId, $session->id), $orderId);
+
+                return null;
+            }
+            if (!$session->hasPassed($now)) {
                 return null;
             }
         }

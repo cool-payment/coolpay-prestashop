@@ -30,12 +30,16 @@ final class StatusCheckerTest extends TestCase
     /** @var list<string> */
     private $reads = [];
 
+    /** @var callable|null runs during a read, to simulate a concurrent request */
+    private $duringRead;
+
     protected function setUp(): void
     {
         $this->store = new FakeOrderStore();
         $this->store->addOrder(31, 'PS-31', 135000);
         $this->answers = [];
         $this->reads = [];
+        $this->duringRead = null;
     }
 
     private function checker(string $mode = 'sandbox'): StatusChecker
@@ -50,6 +54,9 @@ final class StatusCheckerTest extends TestCase
 
         return new StatusChecker(function (string $id): array {
             $this->reads[] = $id;
+            if ($this->duringRead !== null) {
+                ($this->duringRead)($id);
+            }
             if (!isset($this->answers[$id])) {
                 throw new NetworkException('Could not reach CoolPay.');
             }
@@ -228,17 +235,146 @@ final class StatusCheckerTest extends TestCase
         self::assertSame(OrderSnapshot::STATE_AWAITING, $this->store->orders[31]['state']);
     }
 
-    public function testSessionsOfTheOtherModeAreNotReadAndCountOnlyByTheirEndTime(): void
+    public function testALiveSessionThatTestModeCannotReadNeverEndsByItsClock(): void
     {
-        $this->session('sess-live', 3600, 'live');
+        // The shop went back to test mode while a live session was open: the test key cannot read it, and it may
+        // hold real money. Its end time passed long ago and the sandbox session ended, yet the order is not cancelled.
+        $this->session('sess-live', -86400, 'live');
         $this->session('sess-1', -7200);
         $this->answer('sess-1', 'expired');
 
-        self::assertNull($this->checker()->checkOrder(31, 'PS-31', 'sandbox', self::NOW));
+        self::assertNull($this->checker('sandbox')->checkOrder(31, 'PS-31', 'sandbox', self::NOW));
         self::assertSame(['sess-1'], $this->reads, 'the sandbox key cannot read a live session');
+        self::assertNull($this->checker('sandbox')->checkOrder(31, 'PS-31', 'sandbox', self::NOW + 7 * 86400));
+        self::assertSame(OrderSnapshot::STATE_AWAITING, $this->store->orders[31]['state']);
+        self::assertSame([], $this->store->events);
+        self::assertSame([], $this->store->notes, 'no note on every check');
 
-        $result = $this->checker()->checkOrder(31, 'PS-31', 'sandbox', self::NOW + 7200);
+        // Back in live mode the live session is read: it ended without a payment, so the order is cancelled.
+        $this->answer('sess-live', 'expired');
+        $this->reads = [];
+        $result = $this->checker('live')->checkOrder(31, 'PS-31', 'live', self::NOW + 7 * 86400 + 10);
+
+        self::assertSame(['sess-live'], $this->reads);
         self::assertSame('cancel', $result['action']);
+        self::assertSame(OrderSnapshot::STATE_CANCELLED, $this->store->orders[31]['state']);
+    }
+
+    public function testASandboxSessionOfAShopInLiveModeEndsByItsClock(): void
+    {
+        // The shop moved from test mode to live: the live key cannot read the old sandbox session, which only held
+        // test money, so it counts as ended once its own end time (plus the clock grace) passed.
+        $this->session('sess-test', 3600);
+        $this->session('sess-live', -7200, 'live');
+        $this->answer('sess-live', 'expired');
+
+        self::assertNull($this->checker('live')->checkOrder(31, 'PS-31', 'live', self::NOW), 'the sandbox session is still within its time');
+        self::assertSame(['sess-live'], $this->reads, 'the live key cannot read a sandbox session');
+
+        $result = $this->checker('live')->checkOrder(31, 'PS-31', 'live', self::NOW + 3600 + CheckoutSession::CLOCK_GRACE_SECONDS);
+        self::assertSame('cancel', $result['action']);
+        self::assertSame(OrderSnapshot::STATE_CANCELLED, $this->store->orders[31]['state']);
+    }
+
+    public function testAnExpiredReadCountsOnlyAfterTheSessionsOwnEndTime(): void
+    {
+        // CoolPay turns an expired session into completed when a payment lands late: before the session's own end
+        // time (plus the clock grace) an expired read is unsure, nothing is stored, and the next check reads again.
+        $this->session('sess-1', 600);
+        $this->answer('sess-1', 'expired');
+
+        self::assertNull($this->checker()->checkOrder(31, 'PS-31', 'sandbox', self::NOW));
+        self::assertSame(CheckoutSession::OPEN, $this->store->sessions[31][0]->status);
+        $this->reads = [];
+        self::assertNull($this->checker()->checkOrder(31, 'PS-31', 'sandbox', self::NOW + 600 + CheckoutSession::CLOCK_GRACE_SECONDS - 1));
+        self::assertSame(['sess-1'], $this->reads, 'read again');
+        self::assertSame(CheckoutSession::OPEN, $this->store->sessions[31][0]->status);
+        self::assertSame(OrderSnapshot::STATE_AWAITING, $this->store->orders[31]['state']);
+        self::assertSame([], $this->store->events);
+
+        // From its end time plus the grace on, the expired read ends the session.
+        $result = $this->checker()->checkOrder(31, 'PS-31', 'sandbox', self::NOW + 600 + CheckoutSession::CLOCK_GRACE_SECONDS);
+        self::assertSame('cancel', $result['action']);
+        self::assertSame(CheckoutSession::EXPIRED, $this->store->sessions[31][0]->status);
+    }
+
+    public function testAnExpiredReadBeforeTheEndTimeLetsALatePaymentThrough(): void
+    {
+        $this->session('sess-1', 600);
+        $this->answer('sess-1', 'expired');
+        self::assertNull($this->checker()->checkOrder(31, 'PS-31', 'sandbox', self::NOW));
+
+        // The payment landed late: CoolPay now shows the session completed, and the order is paid.
+        $this->answer('sess-1', 'completed', self::paidBill('TEST-0030'));
+        $result = $this->checker()->checkOrder(31, 'PS-31', 'sandbox', self::NOW + 10);
+
+        self::assertSame('applied', $result['result']);
+        self::assertSame(OrderSnapshot::STATE_PAID, $this->store->orders[31]['state']);
+        self::assertSame(CheckoutSession::COMPLETED, $this->store->sessions[31][0]->status);
+    }
+
+    public function testTheExpiredMarkerNeverOverwritesACompletedSession(): void
+    {
+        // A callback records the payment of the session while the check reads it (the read happens before the order
+        // lock): the expired answer that comes back does not overwrite completed, and the order is not cancelled.
+        $this->session('sess-1', -7200);
+        $this->answer('sess-1', 'expired');
+        $this->duringRead = function (string $id): void {
+            $this->store->orders[31]['paid_reference'] = 'TEST-0031';
+            $this->store->orders[31]['state'] = OrderSnapshot::STATE_PAID;
+            $this->store->setSessionStatus(31, $id, CheckoutSession::COMPLETED);
+        };
+
+        self::assertNull($this->checker()->checkOrder(31, 'PS-31', 'sandbox', self::NOW));
+        self::assertSame(CheckoutSession::COMPLETED, $this->store->sessions[31][0]->status);
+        self::assertSame(OrderSnapshot::STATE_PAID, $this->store->orders[31]['state']);
+        self::assertNotContains('cancel', $this->store->calls);
+    }
+
+    public function testAPaidStateChangeThatFailsAfterTheClaimIsFinishedByTheNextCheck(): void
+    {
+        // The payment is claimed, then the platform's own state change fails (a database fault, or another plugin
+        // failing in it): the check is an error, the session stays open, and the next check finishes the payment.
+        $this->session('sess-1', 3600);
+        $this->answer('sess-1', 'completed', self::paidBill('TEST-0040'));
+        $this->store->failStateChangeOf = 31;
+
+        try {
+            $this->checker()->checkOrder(31, 'PS-31', 'sandbox', self::NOW);
+            self::fail('a failed state change must reach the caller');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('could not be changed', $e->getMessage());
+        }
+        self::assertSame('TEST-0040', $this->store->orders[31]['paid_reference'], 'claimed');
+        self::assertSame(OrderSnapshot::STATE_AWAITING, $this->store->orders[31]['state']);
+        self::assertSame(CheckoutSession::OPEN, $this->store->sessions[31][0]->status, 'not completed while the order is not paid');
+        self::assertSame([], $this->store->events, 'not recorded');
+
+        $this->reads = [];
+        $result = $this->checker()->checkOrder(31, 'PS-31', 'sandbox', self::NOW + 10);
+
+        self::assertSame(['sess-1'], $this->reads, 'read again');
+        self::assertSame('applied', $result['result']);
+        self::assertSame('repair_paid', $result['reason']);
+        self::assertSame(OrderSnapshot::STATE_PAID, $this->store->orders[31]['state']);
+        self::assertSame(CheckoutSession::COMPLETED, $this->store->sessions[31][0]->status);
+        self::assertSame(['CoolPay: pembayaran diterima, referensi TEST-0040, metode QRIS, Rp 135.000.'], $this->store->notes[31], 'one paid note');
+    }
+
+    public function testAnOrderWithAClaimedPaymentThatIsNotPaidIsNeverCancelled(): void
+    {
+        // The reference was claimed but the platform's state change failed, so the order still awaits payment. All
+        // its sessions ended, yet it is not cancelled: the payment is finished by the next callback or check.
+        $this->store->orders[31]['paid_reference'] = 'TEST-0050';
+        $this->session('sess-1', -7200);
+        $this->answer('sess-1', 'expired');
+
+        $result = $this->checker()->checkOrder(31, 'PS-31', 'sandbox', self::NOW);
+
+        self::assertSame('ignored', $result['result']);
+        self::assertSame('failure_after_payment', $result['reason']);
+        self::assertSame(OrderSnapshot::STATE_AWAITING, $this->store->orders[31]['state']);
+        self::assertNotContains('cancel', $this->store->calls);
     }
 
     public function testASessionAnsweringForAnotherOrderIsIgnored(): void

@@ -53,6 +53,19 @@ final class DecisionEngineTest extends TestCase
 
         self::assertSame(Decision::MARK_PAID, $decision->action);
         self::assertSame('repair_paid', $decision->reason);
+        // The note comes last in "mark paid", so the failed attempt never wrote it.
+        self::assertSame('CoolPay: pembayaran diterima, referensi TEST-0001, metode VA_BCA, Rp 60.000.', $decision->note);
+    }
+
+    public function testSamePaymentFinishesAGroupWhoseOtherOrderStillAwaitsPayment(): void
+    {
+        // A cart split into several orders: the first one is paid, another still awaits payment after a fault.
+        $order = new OrderSnapshot(7, 'PS-7', OrderSnapshot::STATE_PAID, 60000, 'TEST-0001', 'IDR', true);
+
+        $decision = DecisionEngine::decide($order, self::paid(), 'sandbox');
+
+        self::assertSame(Decision::MARK_PAID, $decision->action);
+        self::assertSame('repair_paid', $decision->reason);
     }
 
     public function testSecondPaidReferenceIsADuplicatePaymentWithoutStateChange(): void

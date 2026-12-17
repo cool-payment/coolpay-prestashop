@@ -44,7 +44,13 @@ final class OrderSnapshot
     /** @var string ISO code of the ORDER's own currency (CoolPay only takes IDR) */
     public $currency;
 
-    public function __construct(int $orderId, string $merchantRef, string $state, ?int $amount, ?string $paidReference, string $currency = 'IDR')
+    /**
+     * @var bool another order of the same group still awaits payment (a platform that splits one cart into several
+     *           orders, which CoolPay sees as one payment)
+     */
+    public $groupAwaiting;
+
+    public function __construct(int $orderId, string $merchantRef, string $state, ?int $amount, ?string $paidReference, string $currency = 'IDR', bool $groupAwaiting = false)
     {
         $this->orderId = $orderId;
         $this->merchantRef = $merchantRef;
@@ -52,6 +58,7 @@ final class OrderSnapshot
         $this->amount = $amount;
         $this->paidReference = $paidReference;
         $this->currency = strtoupper($currency);
+        $this->groupAwaiting = $groupAwaiting;
     }
 
     public function isRupiah(): bool

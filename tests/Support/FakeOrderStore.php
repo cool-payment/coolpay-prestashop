@@ -46,6 +46,18 @@ final class FakeOrderStore implements OrderStore
     /** @var callable|null runs inside markPaid() before the claim, to simulate a concurrent request */
     public $beforeClaim;
 
+    /** @var array<int, array<int, string>> the other orders of an order's group (id => state), like a split cart */
+    public $siblings = [];
+
+    /**
+     * @var int|null the order whose state change fails once, after the payment was claimed (a database fault, or
+     *               another module failing in PrestaShop's paid state change)
+     */
+    public $failStateChangeOf;
+
+    /** @var list<int> every move of an order into the paid state (PrestaShop adds a payment row for each one) */
+    public $paidTransitions = [];
+
     public function addOrder(int $orderId, string $merchantRef, ?int $amount, string $state = OrderSnapshot::STATE_AWAITING, string $currency = 'IDR'): void
     {
         $this->orders[$orderId] = [
@@ -131,7 +143,9 @@ final class FakeOrderStore implements OrderStore
             throw new OrderUnavailableException('the order no longer exists.');
         }
 
-        return new OrderSnapshot($orderId, $order['merchant_ref'], $order['state'], $order['amount'], $order['paid_reference'], $order['currency']);
+        $groupAwaiting = in_array(OrderSnapshot::STATE_AWAITING, $this->siblings[$orderId] ?? [], true);
+
+        return new OrderSnapshot($orderId, $order['merchant_ref'], $order['state'], $order['amount'], $order['paid_reference'], $order['currency'], $groupAwaiting);
     }
 
     public function sessions(int $orderId): array
@@ -142,7 +156,8 @@ final class FakeOrderStore implements OrderStore
     public function setSessionStatus(int $orderId, string $sessionId, string $status): void
     {
         foreach ($this->sessions[$orderId] ?? [] as $session) {
-            if ($session->id === $sessionId) {
+            // Like the repository: expired is written only over open, never over completed.
+            if ($session->id === $sessionId && ($status !== CheckoutSession::EXPIRED || $session->status === CheckoutSession::OPEN)) {
                 $session->status = $status;
             }
         }
@@ -167,7 +182,25 @@ final class FakeOrderStore implements OrderStore
         if (!$this->claim($orderId, $event->reference)) {
             return false;
         }
-        $this->orders[$orderId]['state'] = OrderSnapshot::STATE_PAID;
+        // Like PrestaShopOrderStore: every order of the group in id order, skipping those already paid.
+        $ids = array_merge([$orderId], array_keys($this->siblings[$orderId] ?? []));
+        sort($ids);
+        foreach ($ids as $id) {
+            $state = $id === $orderId ? $this->orders[$orderId]['state'] : $this->siblings[$orderId][$id];
+            if ($state === OrderSnapshot::STATE_PAID) {
+                continue;
+            }
+            if ($this->failStateChangeOf === $id) {
+                $this->failStateChangeOf = null;
+                throw new \RuntimeException(sprintf('The state of order %d could not be changed.', $id));
+            }
+            if ($id === $orderId) {
+                $this->orders[$orderId]['state'] = OrderSnapshot::STATE_PAID;
+            } else {
+                $this->siblings[$orderId][$id] = OrderSnapshot::STATE_PAID;
+            }
+            $this->paidTransitions[] = $id;
+        }
         $this->calls[] = 'markPaid:' . $event->reference;
         if ($note !== null) {
             $this->addNote($orderId, $note);

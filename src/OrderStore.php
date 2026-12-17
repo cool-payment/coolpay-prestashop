@@ -54,7 +54,8 @@ interface OrderStore
 
     /**
      * Stores what CoolPay said about a session of the order (CheckoutSession::OPEN, COMPLETED, or EXPIRED).
-     * COMPLETED only after the payment of that session was recorded for the order.
+     * COMPLETED only after the payment of that session was recorded for the order. EXPIRED is written only over OPEN,
+     * never over COMPLETED (a late payment turns an expired session into completed, never the other way round).
      */
     public function setSessionStatus(int $orderId, string $sessionId, string $status): void;
 
@@ -72,7 +73,10 @@ interface OrderStore
 
     /**
      * Records $event->reference as the payment of the order and moves it to the paid state, with $note (if any) as a
-     * staff note. Atomic: returns false (and changes nothing) when another reference is already recorded.
+     * staff note. Atomic: returns false (and changes nothing) when another reference is already recorded. Idempotent
+     * for the reference already recorded: it finishes the orders (of the group) not yet in the paid state, without a
+     * second payment for those already done. Throws when an order is not in the paid state afterwards (a state
+     * change that failed or did not take), so the payment never counts as recorded for an order that is not paid.
      */
     public function markPaid(int $orderId, PaymentEvent $event, ?string $note): bool;
 

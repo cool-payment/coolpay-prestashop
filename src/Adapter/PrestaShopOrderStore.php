@@ -76,6 +76,14 @@ final class PrestaShopOrderStore implements OrderStore
         } catch (\InvalidArgumentException $e) {
             $amount = null;
         }
+        // A fault between the state changes of two orders of a group leaves the rest awaiting payment: the same
+        // payment then finishes them (the snapshot alone only shows the first order).
+        $groupAwaiting = false;
+        foreach (self::group($order) as $member) {
+            if ((int) $member->id !== $orderId && (int) $member->current_state === $this->awaitingStateId) {
+                $groupAwaiting = true;
+            }
+        }
 
         return new OrderSnapshot(
             $orderId,
@@ -83,7 +91,8 @@ final class PrestaShopOrderStore implements OrderStore
             $this->stateOf((int) $order->current_state),
             $amount,
             $row['paid_reference'] !== null && $row['paid_reference'] !== '' ? (string) $row['paid_reference'] : null,
-            $currency
+            $currency,
+            $groupAwaiting
         );
     }
 
@@ -133,8 +142,17 @@ final class PrestaShopOrderStore implements OrderStore
             return false;
         }
         $paidState = (int) \Configuration::get('PS_OS_PAYMENT');
-        foreach (self::group(new \Order($orderId)) as $order) {
+        // Orders already in the paid state are skipped (no second payment): a retry finishes only the rest.
+        $group = self::group(new \Order($orderId));
+        foreach ($group as $order) {
             $this->setState($order, $paidState);
+        }
+        // The payment counts as recorded only when every order of the group is really paid: a state change that did
+        // not take (PrestaShop does not report every failed write) is an error, answered 5xx so it is finished later.
+        foreach ($group as $order) {
+            if ($this->repository->orderState((int) $order->id) !== $paidState) {
+                throw new DatabaseException(sprintf('Order %d is not in the paid state after the payment %s was recorded.', (int) $order->id, $event->reference));
+            }
         }
         $this->setTransactionId(new \Order($orderId), $event);
         if ($note !== null) {

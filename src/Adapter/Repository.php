@@ -113,6 +113,12 @@ final class Repository
     }
 
     /** Whether a PrestaShop order row exists (to tell a deleted order from one that failed to load). */
+    /** The order's current state id, read from the database (not from PrestaShop's object cache). */
+    public function orderState(int $orderId): int
+    {
+        return (int) $this->value('SELECT `current_state` FROM `' . _DB_PREFIX_ . 'orders` WHERE `id_order` = ' . (int) $orderId);
+    }
+
     public function orderExists(int $orderId): bool
     {
         return (bool) $this->value('SELECT 1 FROM `' . _DB_PREFIX_ . 'orders` WHERE `id_order` = ' . (int) $orderId);
@@ -232,7 +238,12 @@ final class Repository
 
     public function setSessionStatus(int $orderId, string $sessionId, string $status): void
     {
-        $this->ok($this->db->update(self::SESSION_TABLE, ['status' => pSQL($status), 'date_upd' => date('Y-m-d H:i:s')], '`id_order` = ' . (int) $orderId . " AND `session_id` = '" . pSQL($sessionId) . "'"));
+        $where = '`id_order` = ' . (int) $orderId . " AND `session_id` = '" . pSQL($sessionId) . "'";
+        if ($status === CheckoutSession::EXPIRED) {
+            // Never over completed: a late payment turns an expired session into completed, not the other way round.
+            $where .= " AND `status` = '" . pSQL(CheckoutSession::OPEN) . "'";
+        }
+        $this->ok($this->db->update(self::SESSION_TABLE, ['status' => pSQL($status), 'date_upd' => date('Y-m-d H:i:s')], $where));
     }
 
     /**
@@ -310,7 +321,8 @@ final class Repository
     /**
      * Orders of one shop still awaiting payment, created after $since, with a session of the active mode (the only
      * mode the shop's key can read), least recently checked first. Filtering the mode here, not in the caller, keeps
-     * orders of the other mode from filling every batch.
+     * orders of the other mode from filling every batch. An order whose payment reference is claimed but that (or
+     * another order of its group) still awaits payment stays in: the check finishes its payment.
      *
      * @return list<array<string, mixed>>
      */
@@ -318,9 +330,10 @@ final class Repository
     {
         return $this->rows('SELECT c.* FROM `' . _DB_PREFIX_ . self::ORDER_TABLE . '` c
             INNER JOIN `' . _DB_PREFIX_ . 'orders` o ON o.`id_order` = c.`id_order`
-            WHERE o.`current_state` = ' . (int) $awaitingStateId . '
+            WHERE EXISTS (
+                SELECT 1 FROM `' . _DB_PREFIX_ . 'orders` g
+                WHERE g.`reference` = o.`reference` AND g.`id_customer` = o.`id_customer` AND g.`current_state` = ' . (int) $awaitingStateId . ')
               AND c.`id_shop` = ' . (int) $shopId . "
-              AND c.`paid_reference` IS NULL
               AND c.`date_add` >= '" . pSQL($since) . "'
               AND (c.`session_mode` = '" . pSQL($mode) . "' OR EXISTS (
                 SELECT 1 FROM `" . _DB_PREFIX_ . self::SESSION_TABLE . "` s

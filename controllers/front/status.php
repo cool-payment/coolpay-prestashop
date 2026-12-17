@@ -72,7 +72,8 @@ class CoolpayStatusModuleFrontController extends ModuleFrontController
                 $state = $this->module->customerState($order);
             } catch (CoolPayException $e) {
                 $this->module->logger()->warning('Status check for order ' . $order->id . ' failed: ' . $e->getMessage(), (int) $order->id);
-            } catch (\RuntimeException $e) {
+            } catch (\Throwable $e) {
+                // Lock busy, a database fault, or another module failing in the paid state change: read again later.
                 $this->module->logger()->warning('Status check for order ' . $order->id . ' skipped: ' . $e->getMessage(), (int) $order->id);
             }
         }
@@ -118,7 +119,7 @@ class CoolpayStatusModuleFrontController extends ModuleFrontController
                     } elseif ($result['result'] === 'applied') {
                         ++$summary['changed'];
                     }
-                } catch (\Exception $e) {
+                } catch (\Throwable $e) {
                     ++$summary['errors'];
                     $this->module->logger()->warning('Cron status check for order ' . $orderId . ' failed: ' . $e->getMessage(), $orderId);
                 }
