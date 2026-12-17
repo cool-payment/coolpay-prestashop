@@ -1,7 +1,10 @@
 import { expect, test, type APIRequestContext } from '@playwright/test';
 import { createHmac } from 'node:crypto';
 import { dashboardContext, resendCallback } from '../lib/coolpay';
-import { merchant } from '../lib/env';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { merchant, PHP, SHOP_DIR } from '../lib/env';
 import {
   addToCart,
   ageSessions,
@@ -51,6 +54,24 @@ function sql(statement: string): void {
     }
     echo json_encode(['ok' => true]);
   `);
+}
+
+const FAULT_MODULE = 'coolpaye2efault';
+
+/** Installs a module whose hook fails once in the paid state change of the given order (e2e fixture, never shipped). */
+function installFaultModule(orderId: number): void {
+  fs.cpSync(path.join(__dirname, '..', 'fixtures', FAULT_MODULE), path.join(SHOP_DIR, 'modules', FAULT_MODULE), { recursive: true });
+  execFileSync(PHP, ['-d', 'memory_limit=1G', path.join(SHOP_DIR, 'bin/console'), 'prestashop:module', 'install', FAULT_MODULE], { stdio: 'pipe', timeout: 120_000 });
+  psJson(`Configuration::updateGlobalValue('COOLPAY_E2E_FAIL_ORDER', ${Number(orderId)}); echo json_encode(['ok' => true]);`);
+}
+
+function removeFaultModule(): void {
+  try {
+    execFileSync(PHP, ['-d', 'memory_limit=1G', path.join(SHOP_DIR, 'bin/console'), 'prestashop:module', 'uninstall', FAULT_MODULE], { stdio: 'pipe', timeout: 120_000 });
+  } finally {
+    fs.rmSync(path.join(SHOP_DIR, 'modules', FAULT_MODULE), { recursive: true, force: true });
+    psJson(`Configuration::deleteByName('COOLPAY_E2E_FAIL_ORDER'); echo json_encode(['ok' => true]);`);
+  }
 }
 
 function eventCount(): number {
@@ -358,18 +379,20 @@ test('the settings page: learnt merchant code, its notice, the prefix rule, and 
   const copyWarning = page.getByText(
     'Toko ini sekarang berjalan di http://localhost:8082/, tetapi sesi pembayaran CoolPay pertamanya dibuat di https://toko-asli.example/. Bila ini salinan toko (staging, uji coba, atau kloning), salinan ini memakai awalan nomor pesanan dan kunci yang sama dengan toko asli',
   );
-  const moved = page.getByRole('button', { name: 'Toko ini memang pindah ke alamat ini, bukan salinan' });
+  const markChecked = page.getByRole('button', { name: 'Tandai sudah diperiksa' });
+  const checkedHelp = page.getByText('Tekan setelah salinan ini memakai awalan atau akun CoolPay sendiri, atau bila toko memang pindah ke alamat ini.');
   try {
     await page.goto(settingsUrl);
     await expect(copyWarning).toBeVisible();
-    await expect(moved).toBeVisible();
+    await expect(markChecked).toBeVisible();
+    await expect(checkedHelp).toBeVisible();
     // Saving the settings (as a copy would, for any reason) keeps the recorded address and the warning.
     await page.locator('button[name=submitCoolpaySettings]').click();
     await expect(page.getByText('Pengaturan disimpan.')).toBeVisible();
     await expect(copyWarning).toBeVisible();
     expect(shopUrl()).toBe('https://toko-asli.example/');
     // Only the explicit confirmation records the current address.
-    await moved.click();
+    await markChecked.click();
     await expect(page.getByText('Alamat http://localhost:8082/ dicatat sebagai alamat toko ini.')).toBeVisible();
     await expect(copyWarning).toHaveCount(0);
     expect(shopUrl()).toBe('http://localhost:8082/');
@@ -426,4 +449,86 @@ test('the cron status check needs its token', async ({ request }) => {
   const ok = await request.get(`/index.php?fc=module&module=coolpay&controller=status&cron=${token}`);
   expect(ok.status()).toBe(200);
   expect(await ok.json()).toEqual(expect.objectContaining({ checked: expect.any(Number), changed: expect.any(Number), open: expect.any(Number), errors: 0 }));
+});
+
+test('a payment whose paid state change fails after the claim is finished by the retry, for every order of a split cart, and is never cancelled meanwhile', async ({ page, request }) => {
+  const run = Date.now().toString(36).toUpperCase();
+  resetCustomerCart();
+  await customerLogin(page);
+  await addToCart(page, 1);
+  await checkoutToPayment(page);
+  const firstId = await chooseCoolPayAndOrder(page);
+  await waitForMethods(page);
+  await page.goto('about:blank');
+
+  // PrestaShop split the cart into two orders (one reference, one CoolPay payment for both): a second order joins.
+  const secondId = psJson<{ id: number }>(`
+    $copy = (new Order(${firstId}))->duplicateObject();
+    if (!Validate::isLoadedObject($copy)) {
+      throw new RuntimeException('The second order could not be made.');
+    }
+    echo json_encode(['id' => (int) $copy->id]);
+  `).id;
+  const first = order(firstId);
+  const second = order(secondId);
+  expect(second.reference).toBe(first.reference);
+  expect(second.state).toBe(first.states.awaiting);
+  const amount = Math.round(first.total + second.total);
+  const reference = `TEST-9500-${run}`;
+  const paidNote = `CoolPay: pembayaran diterima, referensi ${reference}`;
+  const paid = body({ reference, merchant_ref: `PS-${firstId}`, amount, total_paid: amount });
+
+  installFaultModule(secondId);
+  try {
+    // The reference is claimed and the first order paid, then another module fails in the state change of the second
+    // order: an error, answered 5xx so CoolPay sends the callback again.
+    const failed = await post(request, paid);
+    expect(failed.status()).toBe(500);
+    let [one, two] = [order(firstId), order(secondId)];
+    expect(one.state).toBe(first.states.paid);
+    expect(two.state).toBe(first.states.awaiting);
+    expect(one.coolpay?.paid_reference).toBe(reference);
+    expect(one.events.filter((e) => e.reference === reference)).toEqual([]);
+
+    // Meanwhile the cron still checks the group (claimed, but an order still awaits payment) and, with every session
+    // over, never cancels it.
+    ageSessions(firstId);
+    await runCron(request);
+    [one, two] = [order(firstId), order(secondId)];
+    expect(one.coolpay?.last_checked_at, 'checked by the cron').toBeTruthy();
+    expect(two.state).toBe(first.states.awaiting);
+    expect(one.state).toBe(first.states.paid);
+
+    // The retry finishes the second order only: no second payment for the first, one paid note on each.
+    const retried = await post(request, paid);
+    expect(retried.status()).toBe(200);
+    expect(await retried.json()).toEqual({ received: true, result: 'applied' });
+    [one, two] = [order(firstId), order(secondId)];
+    for (const done of [one, two]) {
+      expect(done.state).toBe(first.states.paid);
+      expect(done.history.filter((s) => s === first.states.paid)).toHaveLength(1);
+      expect(done.note.split(paidNote).length - 1).toBe(1);
+    }
+    expect(one.payments.reduce((sum, p) => sum + p.amount, 0)).toBe(amount);
+    expect(one.payments.filter((p) => p.transaction_id === reference)).toHaveLength(1);
+    expect(one.events.filter((e) => e.reference === reference)).toEqual([expect.objectContaining({ status: 'PAID', reason: 'repair_paid' })]);
+
+    // A plain replay of the fully applied payment is a duplicate and changes nothing.
+    const replay = await post(request, paid);
+    expect(replay.status()).toBe(200);
+    expect(await replay.json()).toEqual({ received: true, result: 'duplicate' });
+    expect([order(firstId), order(secondId)]).toEqual([one, two]);
+  } finally {
+    removeFaultModule();
+  }
+
+  // The expired marker is written only over open, never over completed (the shop's own repository).
+  const sessionId = first.sessions[0].session_id;
+  const marker = psJson<{ status: string }>(`
+    $repository = Module::getInstanceByName('coolpay')->repository();
+    $repository->setSessionStatus(${firstId}, ${JSON.stringify(sessionId)}, 'completed');
+    $repository->setSessionStatus(${firstId}, ${JSON.stringify(sessionId)}, 'expired');
+    echo json_encode(['status' => (string) Db::getInstance()->getValue('SELECT status FROM ' . _DB_PREFIX_ . 'coolpay_session WHERE id_order = ${firstId} AND session_id = ' . "'" . pSQL(${JSON.stringify(sessionId)}) . "'", false)]);
+  `);
+  expect(marker.status).toBe('completed');
 });
