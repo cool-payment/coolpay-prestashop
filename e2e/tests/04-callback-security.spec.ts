@@ -4,6 +4,7 @@ import { dashboardContext, resendCallback } from '../lib/coolpay';
 import { merchant } from '../lib/env';
 import {
   addToCart,
+  ageSessions,
   boLogin,
   boUrl,
   checkoutToPayment,
@@ -42,6 +43,16 @@ function sign(raw: string, secret = merchant().COOLPAY_CALLBACK_SECRET): string 
   return 'sha256=' + createHmac('sha256', secret).update(raw).digest('hex');
 }
 
+/** Runs SQL on the shop database ({p} = table prefix): renames that simulate a database fault. */
+function sql(statement: string): void {
+  psJson(`
+    if (!Db::getInstance()->execute(str_replace('{p}', _DB_PREFIX_, ${JSON.stringify(statement)}))) {
+      throw new RuntimeException('SQL failed');
+    }
+    echo json_encode(['ok' => true]);
+  `);
+}
+
 function eventCount(): number {
   return psJson<{ n: number }>(`echo json_encode(['n' => (int) Db::getInstance()->getValue('SELECT COUNT(*) FROM ' . _DB_PREFIX_ . 'coolpay_event', false)]);`).n;
 }
@@ -62,6 +73,8 @@ test('forged, other-mode, replayed, late, double, unknown, deleted, other-mercha
   await checkoutToPayment(page);
   const pendingId = await chooseCoolPayAndOrder(page);
   await waitForMethods(page);
+  // Leave the payment page: its status polling must not run checks of its own during this test.
+  await page.goto('about:blank');
   const pendingBefore = order(pendingId);
   expect(pendingBefore.state).toBe(pendingBefore.states.awaiting);
 
@@ -86,41 +99,51 @@ test('forged, other-mode, replayed, late, double, unknown, deleted, other-mercha
 
   // Both modes share the callback URL: a callback signed with the live secret while the shop works in test mode,
   // or a sandbox-signed one that says it is live, is answered 200 "ignored" (so the queue keeps moving) and never
-  // changes the order state.
+  // changes the order state. Real money came in with the live one, so staff see it on the order: reference and
+  // amount, once, also though the order never had a live session.
   expect(state.liveCallbackSecret, 'run 00-install first').toBeTruthy();
   const liveBody = body({ merchant_ref: `PS-${pendingId}`, reference: 'PAY-9001', sandbox: false });
-  const liveRes = await post(request, liveBody, state.liveCallbackSecret);
-  expect(liveRes.status()).toBe(200);
-  expect(await liveRes.json()).toEqual({ received: true, result: 'ignored' });
+  for (let i = 0; i < 2; i++) {
+    const liveRes = await post(request, liveBody, state.liveCallbackSecret);
+    expect(liveRes.status()).toBe(200);
+    expect(await liveRes.json()).toEqual({ received: true, result: 'ignored' });
+  }
   const flagBody = body({ merchant_ref: `PS-${pendingId}`, reference: 'TEST-9007', sandbox: false });
   const flagRes = await post(request, flagBody);
   expect(flagRes.status()).toBe(200);
   expect(await flagRes.json()).toEqual({ received: true, result: 'ignored' });
 
-  const pendingAfter = order(pendingId);
-  expect(pendingAfter.state).toBe(pendingBefore.states.awaiting);
-  expect(pendingAfter.events).toEqual([]);
-  expect(pendingAfter.payments).toEqual([]);
-  expect(pendingAfter.note).toBe(pendingBefore.note);
-
-  // A live PAID for an order that has a live session (it was paid in live mode, then the shop went back to test
-  // mode) is still ignored, but staff see it on the order: reference and amount, once.
-  psJson(`
-    Module::getInstanceByName('coolpay')->repository()->addSession(${pendingId}, new CoolPay\\PrestaShop\\CheckoutSession('cs_live_e2e_${pendingId}', 'live', 60000, time() + 3600));
-    echo json_encode(['ok' => true]);
-  `);
-  for (let i = 0; i < 2; i++) {
-    const res = await post(request, liveBody, state.liveCallbackSecret);
-    expect(await res.json()).toEqual({ received: true, result: 'ignored' });
-  }
   const noted = order(pendingId);
   expect(noted.state).toBe(pendingBefore.states.awaiting);
+  expect(noted.history).toEqual(pendingBefore.history);
   expect(noted.payments).toEqual([]);
   expect(noted.coolpay!.paid_reference).toBeNull();
   expect(noted.events).toEqual([expect.objectContaining({ reference: 'PAY-9001', status: 'LIVE_IGNORED', action: 'note', reason: 'live_payment_in_test_mode' })]);
   const liveNote = 'CoolPay: pembayaran live PAY-9001 sebesar Rp 60.000 masuk, tetapi toko sedang dalam mode uji, jadi status pesanan tidak diubah.';
   expect(noted.note.split(liveNote).length - 1).toBe(1);
 
+  // Callbacks of a payment link or an open payment code of the same account are not payments of a checkout session
+  // of this module, whatever merchant_ref they carry: 200, logged, never applied.
+  for (const extra of [{ payment_link_id: 'pl_e2e_1', payment_link_code: 'E2E1' }, { payment_type: 'open', parent_reference: 'TEST-OPEN-1' }]) {
+    const res = await post(request, body({ merchant_ref: `PS-${pendingId}`, reference: 'TEST-9010', ...extra }));
+    expect(res.status()).toBe(200);
+    expect(await res.json()).toEqual({ received: true, result: 'not_checkout' });
+  }
+  // merchant_ref is matched exactly: the same order number in other letter case is another order.
+  const lower = await post(request, body({ merchant_ref: `ps-${pendingId}`, reference: 'TEST-9011' }));
+  expect(lower.status()).toBe(200);
+  expect(await lower.json()).toEqual({ received: true, result: 'unknown_order' });
+  const unchanged = order(pendingId);
+  expect(unchanged.state).toBe(noted.state);
+  expect(unchanged.history).toEqual(noted.history);
+  expect(unchanged.events).toEqual(noted.events);
+  expect(unchanged.note).toBe(noted.note);
+
+  // The order also gets a live session (paid in live mode before, say).
+  psJson(`
+    Module::getInstanceByName('coolpay')->repository()->addSession(${pendingId}, new CoolPay\\PrestaShop\\CheckoutSession('cs_live_e2e_${pendingId}', 'live', 60000, time() + 3600));
+    echo json_encode(['ok' => true]);
+  `);
   // The cron batch is filtered by mode in SQL: in live mode only orders with a live session are read, so orders
   // of the other mode can never fill the batch.
   const batches = psJson<{ live: number[]; sandbox: number[]; liveWithoutLiveSession: number }>(`
@@ -140,6 +163,44 @@ test('forged, other-mode, replayed, late, double, unknown, deleted, other-mercha
   expect(batches.live).toContain(pendingId);
   expect(batches.liveWithoutLiveSession).toBe(0);
   expect(batches.sandbox).toContain(pendingId);
+
+  // An order with a noted live payment is never cancelled automatically, even when all its sessions have ended:
+  // staff decide. One note says why.
+  ageSessions(pendingId);
+  await runCron(request);
+  ageSessions(pendingId);
+  await runCron(request);
+  const kept = order(pendingId);
+  expect(kept.state).toBe(pendingBefore.states.awaiting);
+  expect(kept.history).toEqual(pendingBefore.history);
+  const keptNote = 'CoolPay: semua sesi pembayaran pesanan ini berakhir, tetapi pesanan tidak dibatalkan otomatis karena ada pembayaran live yang tercatat di catatan pesanan ini.';
+  expect(kept.note.split(keptNote).length - 1).toBe(1);
+  expect(kept.note).not.toContain('berakhir tanpa pembayaran');
+
+  // A database fault while the order is looked up is answered 500 (CoolPay retries), never 200 "unknown_order".
+  sql('RENAME TABLE `{p}coolpay_order` TO `{p}coolpay_order_e2e`');
+  try {
+    const fault = await post(request, body({ merchant_ref: `PS-${pendingId}`, reference: 'TEST-9012' }));
+    expect(fault.status()).toBe(500);
+    expect(await fault.json()).toEqual({ error: 'processing_failed' });
+    // PrestaShop 9 on PHP 8 throws on its own (PDO reports errors as exceptions by default). With PDO errors not
+    // reported (PHP 7.4, PrestaShop 8.1/8.2) the failed query returns false; the module still throws.
+    const silent = psJson<{ raw: unknown; lookup: string }>(`
+      $db = Db::getInstance();
+      $db->getLink()->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_SILENT);
+      $raw = $db->getValue("SELECT id_order FROM " . _DB_PREFIX_ . "coolpay_order WHERE merchant_ref = 'PS-${pendingId}'", false);
+      try {
+        Module::getInstanceByName('coolpay')->repository()->findOrderIdByMerchantRef('PS-${pendingId}');
+        $lookup = 'no exception';
+      } catch (CoolPay\\PrestaShop\\Adapter\\DatabaseException $e) {
+        $lookup = get_class($e);
+      }
+      echo json_encode(['raw' => $raw, 'lookup' => $lookup]);
+    `);
+    expect(silent).toEqual({ raw: false, lookup: 'CoolPay\\PrestaShop\\Adapter\\DatabaseException' });
+  } finally {
+    sql('RENAME TABLE `{p}coolpay_order_e2e` TO `{p}coolpay_order`');
+  }
 
   // 2. Replayed: CoolPay sends the PAID callback of the paid order again (dashboard "Kirim ulang"): ignored.
   const paidBefore = order(state.paidOrder);
@@ -215,6 +276,33 @@ test('forged, other-mode, replayed, late, double, unknown, deleted, other-mercha
   // this shop, so the payment is applied; the shop records a notice for the settings page.
   expect(psJson<{ code: string }>(`echo json_encode(['code' => (string) Configuration::get('COOLPAY_MERCHANT_CODE')]);`).code).toBe(merchant().COOLPAY_MERCHANT_CODE);
   const otherMerchant = body({ merchant_ref: `PS-${pendingId}`, merchant_code: 'MRC-0000001', reference: 'TEST-9003' });
+  // First a database fault while the payment is recorded: an error answered 500, not a lost race (no "Pembayaran
+  // ganda" note, nothing recorded as processed). CoolPay's retry then applies it.
+  const heldEvents = order(pendingId).events.length;
+  sql('ALTER TABLE `{p}coolpay_order` RENAME COLUMN `paid_method` TO `paid_method_e2e`');
+  try {
+    const fault = await post(request, otherMerchant);
+    expect(fault.status()).toBe(500);
+    // The same failed claim with PDO errors not reported (PHP 7.4): still an error, not a lost race.
+    const silentClaim = psJson<{ claim: string }>(`
+      Db::getInstance()->getLink()->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_SILENT);
+      try {
+        $won = Module::getInstanceByName('coolpay')->repository()->claimPayment(${pendingId}, 'TEST-9013', 'VA_BCA', null);
+        $claim = $won ? 'claimed' : 'lost race';
+      } catch (CoolPay\\PrestaShop\\Adapter\\DatabaseException $e) {
+        $claim = get_class($e);
+      }
+      echo json_encode(['claim' => $claim]);
+    `);
+    expect(silentClaim.claim).toBe('CoolPay\\PrestaShop\\Adapter\\DatabaseException');
+  } finally {
+    sql('ALTER TABLE `{p}coolpay_order` RENAME COLUMN `paid_method_e2e` TO `paid_method`');
+  }
+  const afterFault = order(pendingId);
+  expect(afterFault.state).toBe(afterFault.states.error);
+  expect(afterFault.coolpay!.paid_reference).toBeNull();
+  expect(afterFault.events).toHaveLength(heldEvents);
+  expect(afterFault.note).not.toContain('Pembayaran ganda');
   const otherRes = await post(request, otherMerchant);
   expect(otherRes.status()).toBe(200);
   expect(await otherRes.json()).toEqual({ received: true, result: 'applied' });
@@ -256,6 +344,23 @@ test('the settings page: learnt merchant code, its notice, the prefix rule, and 
   await page.goto(settingsUrl);
   await expect(page.getByText(/Cron cek status terakhir berjalan pada .+, lebih dari satu jam lalu\./)).toBeVisible();
   await runCron(request);
+
+  // A copy of the shop: the address recorded with the first checkout session differs from the current one.
+  const recorded = psJson<{ url: string }>(`echo json_encode(['url' => (string) Configuration::get('COOLPAY_SHOP_URL')]);`).url;
+  expect(recorded).toBe('http://localhost:8082/');
+  await page.goto(settingsUrl);
+  await expect(page.getByText(/Toko ini sekarang berjalan di/)).toHaveCount(0);
+  psJson(`Configuration::updateValue('COOLPAY_SHOP_URL', 'https://toko-asli.example/'); echo json_encode(['ok' => true]);`);
+  try {
+    await page.goto(settingsUrl);
+    await expect(
+      page.getByText(
+        'Toko ini sekarang berjalan di http://localhost:8082/, tetapi sesi pembayaran CoolPay pertamanya dibuat di https://toko-asli.example/. Bila ini salinan toko (staging, uji coba, atau kloning), salinan ini memakai awalan nomor pesanan dan kunci yang sama dengan toko asli',
+      ),
+    ).toBeVisible();
+  } finally {
+    psJson(`Configuration::updateValue('COOLPAY_SHOP_URL', ${JSON.stringify(recorded)}); echo json_encode(['ok' => true]);`);
+  }
 });
 
 test('turning off Aktif di checkout hides CoolPay at checkout while callbacks keep working', async ({ page, browser, request }) => {
