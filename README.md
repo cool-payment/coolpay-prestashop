@@ -34,7 +34,7 @@ Cara lain lewat terminal: ekstrak zip ke folder `modules/` (hasilnya `modules/co
 | URL callback | Hanya dibaca. Salin ke Dashboard CoolPay, menu Integrasi, **URL callback**. |
 | URL cek status (cron) | Hanya dibaca. **Wajib dipasang**, lihat bagian "Cron cek status". |
 
-**Satu akun CoolPay untuk satu toko.** Toko kedua, atau salinan staging toko ini, perlu akun CoolPay sendiri, atau paling tidak awalan nomor pesanan sendiri. Tanpa itu kedua toko mengirim nomor pesanan yang sama (`PS-12`) ke satu akun, dan callback satu toko bisa sampai ke pesanan toko lain. Halaman pengaturan memberi peringatan bila toko berjalan di alamat lain dari alamat saat sesi pembayaran pertamanya dibuat (salinan staging atau kloning); simpan pengaturan sekali bila toko memang pindah alamat.
+**Satu akun CoolPay untuk satu toko.** Toko kedua, atau salinan staging toko ini, perlu akun CoolPay sendiri, atau paling tidak awalan nomor pesanan sendiri. Tanpa itu kedua toko mengirim nomor pesanan yang sama (`PS-12`) ke satu akun, dan callback satu toko bisa sampai ke pesanan toko lain. Halaman pengaturan memberi peringatan bila toko berjalan di alamat lain dari alamat saat sesi pembayaran pertamanya dibuat (salinan staging atau kloning). Menyimpan pengaturan tidak menghapus peringatan itu. Bila toko memang pindah alamat, tekan **Toko ini memang pindah ke alamat ini, bukan salinan** di peringatan itu; hanya tombol itu yang mencatat alamat baru.
 
 **Jangan menonaktifkan atau mencopot modul untuk menyembunyikan CoolPay.** Modul yang nonaktif tidak menerima callback, halaman status, dan cron lagi (PrestaShop menjawab 404), jadi pesanan yang masih menunggu pembayaran tidak pernah diperbarui. Pakai **Aktif di checkout**.
 
