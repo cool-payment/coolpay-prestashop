@@ -28,13 +28,17 @@ class Coolpaye2efault extends Module
         return parent::install() && $this->registerHook('actionPaymentConfirmation');
     }
 
-    /** Runs first in OrderHistory::changeIdOrderState() for the paid state, before the order changes. */
+    /**
+     * Runs first in OrderHistory::changeIdOrderState() for the paid state, before the order changes. PrestaShop
+     * swallows an Exception from a module hook outside debug mode, so the failure is a PHP Error (a TypeError in
+     * another module, say), which does reach the caller.
+     */
     public function hookActionPaymentConfirmation(array $params): void
     {
         $orderId = (int) ($params['id_order'] ?? 0);
         if ($orderId > 0 && (int) Configuration::getGlobalValue('COOLPAY_E2E_FAIL_ORDER') === $orderId) {
             Configuration::updateGlobalValue('COOLPAY_E2E_FAIL_ORDER', 0);
-            throw new RuntimeException('e2e: another module failed in the paid state change of order ' . $orderId);
+            throw new Error('e2e: another module failed in the paid state change of order ' . $orderId);
         }
     }
 }

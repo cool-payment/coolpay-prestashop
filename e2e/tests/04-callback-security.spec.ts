@@ -185,8 +185,21 @@ test('forged, other-mode, replayed, late, double, unknown, deleted, other-mercha
   expect(batches.liveWithoutLiveSession).toBe(0);
   expect(batches.sandbox).toContain(pendingId);
 
-  // An order with a noted live payment is never cancelled automatically, even when all its sessions have ended:
-  // staff decide. One note says why.
+  // A live session that test mode cannot read never ends by its clock (it may hold real money): the order is not
+  // cancelled, and the cron adds no note on every run.
+  ageSessions(pendingId);
+  await runCron(request);
+  const waiting = order(pendingId);
+  expect(waiting.state).toBe(pendingBefore.states.awaiting);
+  expect(waiting.history).toEqual(pendingBefore.history);
+  expect(waiting.note).toBe(noted.note);
+
+  // Without that live session: an order with a noted live payment is never cancelled automatically either, even
+  // when all its sessions have ended: staff decide. One note says why.
+  psJson(`
+    Db::getInstance()->delete('coolpay_session', 'id_order = ${pendingId} AND mode = ' . "'live'");
+    echo json_encode(['ok' => true]);
+  `);
   ageSessions(pendingId);
   await runCron(request);
   ageSessions(pendingId);
