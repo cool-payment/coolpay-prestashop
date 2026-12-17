@@ -606,6 +606,8 @@ class Coolpay extends PaymentModule
         // HelperForm always posts a hidden submitCoolpaySettings field, so the test button is checked first.
         if (Tools::isSubmit('submitCoolpayTest')) {
             $output .= $this->testConnection();
+        } elseif (Tools::isSubmit('submitCoolpayShopMoved')) {
+            $output .= $this->confirmShopMoved();
         } elseif (Tools::isSubmit('submitCoolpaySettings')) {
             $output .= $this->saveSettings();
         }
@@ -690,7 +692,8 @@ class Coolpay extends PaymentModule
     /**
      * A warning when this shop runs at another address than where its first checkout session was made: a staging
      * copy or clone shares the order number prefix and keys of the original, so its order numbers can collide in the
-     * same CoolPay account. Saving the settings records the current address.
+     * same CoolPay account. Only the explicit confirmation under the warning records the current address; saving the
+     * settings does not (a copy that saves any setting would silence it).
      */
     private function shopCopyWarning(): string
     {
@@ -699,12 +702,31 @@ class Coolpay extends PaymentModule
         if ($recorded === '' || self::comparableUrl($recorded) === self::comparableUrl($current)) {
             return '';
         }
+        $action = AdminController::$currentIndex . '&configure=' . $this->name . '&token=' . Tools::getAdminTokenLite('AdminModules');
 
         return $this->displayWarning(sprintf(
-            $this->l('This shop now runs at %s, but its first CoolPay checkout session was made at %s. If this is a copy of the shop (staging, test, or a clone), it shares the order number prefix and the keys of the original shop, so its order numbers can collide with those of the original in the same CoolPay account: give this copy its own order number prefix or its own CoolPay account. If the shop has really moved, save the settings once to record the new address.'),
+            $this->l('This shop now runs at %s, but its first CoolPay checkout session was made at %s. If this is a copy of the shop (staging, test, or a clone), it shares the order number prefix and the keys of the original shop, so its order numbers can collide with those of the original in the same CoolPay account: give this copy its own order number prefix or its own CoolPay account. Saving the settings does not remove this warning. If the shop has really moved, confirm it with the button below.'),
             Tools::safeOutput($current),
             Tools::safeOutput($recorded)
-        ));
+        ) . '<form method="post" action="' . Tools::safeOutput($action) . '" class="coolpay-shop-moved" style="margin-top:10px">'
+            . '<input type="hidden" name="COOLPAY_SHOP_URL_SHOWN" value="' . Tools::safeOutput($current) . '">'
+            . '<button type="submit" name="submitCoolpayShopMoved" value="1" class="btn btn-default">'
+            . $this->l('This shop has really moved to this address; it is not a copy') . '</button></form>');
+    }
+
+    /**
+     * The admin confirms that the shop moved: the address shown in the warning becomes the recorded one. A shown
+     * address that is no longer the current one (another domain of the shop) records nothing.
+     */
+    private function confirmShopMoved(): string
+    {
+        $current = $this->currentShopUrl();
+        if (!hash_equals($current, (string) Tools::getValue('COOLPAY_SHOP_URL_SHOWN'))) {
+            return $this->displayError($this->l('The shop address changed while the page was open. Check the warning again.'));
+        }
+        Configuration::updateValue(self::CONFIG_SHOP_URL, $current);
+
+        return $this->displayConfirmation(sprintf($this->l('The shop address %s is recorded as the address of this shop.'), Tools::safeOutput($current)));
     }
 
     private function modeLabel(string $mode): string
@@ -798,8 +820,6 @@ class Coolpay extends PaymentModule
             Configuration::updateValue($field, $value);
         }
         Configuration::updateValue(self::CONFIG_MODE, $mode);
-        // Saving the settings at this address confirms it (a moved shop, or a copy that got its own prefix or keys).
-        Configuration::updateValue(self::CONFIG_SHOP_URL, $this->currentShopUrl());
         Configuration::updateValue(self::CONFIG_CHECKOUT_ENABLED, (int) (bool) Tools::getValue(self::CONFIG_CHECKOUT_ENABLED));
         Configuration::updateValue(self::CONFIG_METHODS, json_encode($methods));
         Configuration::updateValue(self::CONFIG_SESSION_TTL, (int) $ttlInput);
