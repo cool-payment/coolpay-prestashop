@@ -10,9 +10,19 @@
 # commit with git archive, never from the working tree, so a rebuild can never ship different library code by
 # accident; the checkout may be at a later commit, but it must contain the pinned one, or the build stops. To move to
 # a new library release, update coolpay-php.commit in its own commit (and run the tests against it).
+#
+# A release is built from a commit: the build stops when the working tree has uncommitted or untracked changes, checks
+# that Composer's installed.php names that commit, and fails when any file in the zip names the build root, the
+# library checkout, /home/, or /tmp/ (Composer is pointed at the library with a relative path, so none is recorded).
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+if [[ -n $(git -C "$ROOT" status --porcelain) ]]; then
+  echo "The working tree has uncommitted or untracked changes; a release is built from a commit only:" >&2
+  git -C "$ROOT" status --short >&2
+  exit 1
+fi
+HEAD_COMMIT=$(git -C "$ROOT" rev-parse HEAD)
 PHP=${PHP:-php}
 COMPOSER_BIN=${COMPOSER_BIN:-composer}
 SDK_DIR=$(cd "${COOLPAY_PHP_DIR:-$ROOT/../coolpay-php}" && pwd)
@@ -76,7 +86,7 @@ cd "$STAGE"
   $json = json_decode(file_get_contents($file), true);
   $json["repositories"] = [["type" => "path", "url" => $argv[2], "options" => ["symlink" => false, "versions" => ["coolpay-id/coolpay-php" => $argv[3]]]]];
   file_put_contents($file, json_encode($json, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
-' "$STAGE/composer.json" "$BUILD/sdk" "$SDK_VERSION"
+' "$STAGE/composer.json" ../sdk "$SDK_VERSION"
 composer install --no-dev --optimize-autoloader --classmap-authoritative --no-interaction --no-progress --quiet
 cp "$ROOT/composer.json" "$STAGE/composer.json"
 rm -f "$STAGE/composer.lock"
@@ -93,5 +103,21 @@ done
 
 rm -f "$OUT"
 "$PHP" "$ROOT/bin/make-zip.php" "$BUILD" coolpay "$OUT"
+# The release must not name the build machine, and must name the commit it was built from.
+UNPACK=$BUILD/unpacked
+mkdir -p "$UNPACK"
+"$PHP" -r '$zip = new ZipArchive(); if ($zip->open($argv[1]) !== true || !$zip->extractTo($argv[2])) { exit(1); }' "$OUT" "$UNPACK"
+if hits=$(grep -rlF -e "$ROOT" -e "$(cd "$ROOT" && pwd -P)" -e "$SDK_DIR" -e /home/ -e /tmp/ "$UNPACK"); then
+  echo "These files of the zip name a local path (build root, library checkout, /home/, or /tmp/):" >&2
+  echo "$hits" | sed "s#^$UNPACK/##" >&2
+  rm -f "$OUT"
+  exit 1
+fi
+BUILT_FROM=$("$PHP" -r '$installed = require $argv[1]; echo $installed["root"]["reference"] ?? "";' "$UNPACK/coolpay/vendor/composer/installed.php")
+if [[ $BUILT_FROM != "$HEAD_COMMIT" ]]; then
+  echo "vendor/composer/installed.php names commit '$BUILT_FROM', not HEAD $HEAD_COMMIT." >&2
+  rm -f "$OUT"
+  exit 1
+fi
 rm -rf "$BUILD"
-echo "built $OUT ($(du -h "$OUT" | cut -f1)), module $VERSION, coolpay-php $SDK_VERSION, pinned commit $SDK_PIN"
+echo "built $OUT ($(du -h "$OUT" | cut -f1)), module $VERSION, coolpay-php $SDK_VERSION, pinned commit $SDK_PIN, from commit $HEAD_COMMIT"
