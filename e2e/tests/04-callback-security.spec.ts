@@ -221,11 +221,14 @@ test('forged, other-mode, replayed, late, double, unknown, deleted, other-mercha
   expect(order(state.paidOrder)).toEqual(paidBefore);
 
   // A late "expired" for the paid order is ignored; a second PAID reference is noted as a double payment.
-  const late = body({ event: 'payment.expired', status: 'EXPIRED', reference: 'TEST-9006', merchant_ref: `PS-${state.paidOrder}`, paid_at: null });
+  // References unique to this run: the paid order comes from 01-va-paid and may already have seen an earlier run of
+  // this file.
+  const run = Date.now().toString(36).toUpperCase();
+  const late = body({ event: 'payment.expired', status: 'EXPIRED', reference: `TEST-9006-${run}`, merchant_ref: `PS-${state.paidOrder}`, paid_at: null });
   const lateRes = await post(request, late);
   expect(lateRes.status()).toBe(200);
   expect(await lateRes.json()).toEqual({ received: true, result: 'ignored' });
-  const second = body({ reference: 'TEST-9005', method: 'QRIS', merchant_ref: `PS-${state.paidOrder}` });
+  const second = body({ reference: `TEST-9005-${run}`, method: 'QRIS', merchant_ref: `PS-${state.paidOrder}` });
   const secondRes = await post(request, second);
   expect(secondRes.status()).toBe(200);
   expect(await secondRes.json()).toEqual({ received: true, result: 'applied' });
@@ -235,7 +238,7 @@ test('forged, other-mode, replayed, late, double, unknown, deleted, other-mercha
   expect(paidAfter.payments).toEqual(paidBefore.payments);
   expect(paidAfter.coolpay!.paid_reference).toBe(state.paidReference);
   expect(paidAfter.note).toContain(
-    `CoolPay: Pembayaran ganda. Referensi TEST-9005 (Rp 60.000) dibayar setelah pesanan lunas dengan referensi ${state.paidReference}. Kembalikan dana ke pelanggan secara manual.`,
+    `CoolPay: Pembayaran ganda. Referensi TEST-9005-${run} (Rp 60.000) dibayar setelah pesanan lunas dengan referensi ${state.paidReference}. Kembalikan dana ke pelanggan secara manual.`,
   );
 
   // 3. Valid signature, unknown merchant_ref: 200 so CoolPay stops retrying, nothing recorded.
@@ -346,18 +349,30 @@ test('the settings page: learnt merchant code, its notice, the prefix rule, and 
   await runCron(request);
 
   // A copy of the shop: the address recorded with the first checkout session differs from the current one.
-  const recorded = psJson<{ url: string }>(`echo json_encode(['url' => (string) Configuration::get('COOLPAY_SHOP_URL')]);`).url;
+  const shopUrl = () => psJson<{ url: string }>(`echo json_encode(['url' => (string) Configuration::get('COOLPAY_SHOP_URL')]);`).url;
+  const recorded = shopUrl();
   expect(recorded).toBe('http://localhost:8082/');
   await page.goto(settingsUrl);
   await expect(page.getByText(/Toko ini sekarang berjalan di/)).toHaveCount(0);
   psJson(`Configuration::updateValue('COOLPAY_SHOP_URL', 'https://toko-asli.example/'); echo json_encode(['ok' => true]);`);
+  const copyWarning = page.getByText(
+    'Toko ini sekarang berjalan di http://localhost:8082/, tetapi sesi pembayaran CoolPay pertamanya dibuat di https://toko-asli.example/. Bila ini salinan toko (staging, uji coba, atau kloning), salinan ini memakai awalan nomor pesanan dan kunci yang sama dengan toko asli',
+  );
+  const moved = page.getByRole('button', { name: 'Toko ini memang pindah ke alamat ini, bukan salinan' });
   try {
     await page.goto(settingsUrl);
-    await expect(
-      page.getByText(
-        'Toko ini sekarang berjalan di http://localhost:8082/, tetapi sesi pembayaran CoolPay pertamanya dibuat di https://toko-asli.example/. Bila ini salinan toko (staging, uji coba, atau kloning), salinan ini memakai awalan nomor pesanan dan kunci yang sama dengan toko asli',
-      ),
-    ).toBeVisible();
+    await expect(copyWarning).toBeVisible();
+    await expect(moved).toBeVisible();
+    // Saving the settings (as a copy would, for any reason) keeps the recorded address and the warning.
+    await page.locator('button[name=submitCoolpaySettings]').click();
+    await expect(page.getByText('Pengaturan disimpan.')).toBeVisible();
+    await expect(copyWarning).toBeVisible();
+    expect(shopUrl()).toBe('https://toko-asli.example/');
+    // Only the explicit confirmation records the current address.
+    await moved.click();
+    await expect(page.getByText('Alamat http://localhost:8082/ dicatat sebagai alamat toko ini.')).toBeVisible();
+    await expect(copyWarning).toHaveCount(0);
+    expect(shopUrl()).toBe('http://localhost:8082/');
   } finally {
     psJson(`Configuration::updateValue('COOLPAY_SHOP_URL', ${JSON.stringify(recorded)}); echo json_encode(['ok' => true]);`);
   }
