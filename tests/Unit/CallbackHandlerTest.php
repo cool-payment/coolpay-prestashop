@@ -33,6 +33,8 @@ final class CallbackHandlerTest extends TestCase
     {
         $this->store = new FakeOrderStore();
         $this->store->addOrder(21, 'PS-21', 60000);
+        // The shop sent the order to CoolPay in test mode: only then does a sandbox payment belong to it.
+        $this->store->addSession(21, new CheckoutSession('sess-21', 'sandbox', 60000, time() + 3600));
         $this->logs = [];
     }
 
@@ -208,19 +210,21 @@ final class CallbackHandlerTest extends TestCase
         self::assertStringContainsString('tidak sama dengan total pesanan', $this->store->notes[21][0]);
     }
 
-    public function testLiveCallbackWhileTheShopIsInTestModeIsAnsweredAndIgnored(): void
+    public function testLiveCallbackWhileTheShopIsInTestModeIsAnsweredAndOnlyNoted(): void
     {
-        // Both modes share the callback URL: a live callback must not block the queue (200) nor touch the order.
+        // Both modes share the callback URL: a live callback must not block the queue (200) nor change the order, but
+        // real money came in, so staff see it on the order (also when the order never had a live session).
         $raw = self::body(['sandbox' => false, 'reference' => 'PAY-0001']);
         [$status, $body] = $this->post($raw, Webhook::computeSignature($raw, self::LIVE_SECRET));
 
         self::assertSame(200, $status);
         self::assertSame(['received' => true, 'result' => 'ignored'], $body);
         self::assertSame(OrderSnapshot::STATE_AWAITING, $this->store->orders[21]['state']);
+        self::assertNull($this->store->orders[21]['paid_reference']);
         self::assertSame([], $this->store->calls);
-        self::assertSame([], $this->store->events);
-        self::assertArrayNotHasKey(21, $this->store->notes, 'no live session: log only');
-        self::assertStringContainsString('the shop works in sandbox mode', end($this->logs)[1]);
+        self::assertCount(1, $this->store->notes[21]);
+        self::assertStringContainsString('pembayaran live PAY-0001 sebesar Rp 60.000 masuk, tetapi toko sedang dalam mode uji', $this->store->notes[21][0]);
+        self::assertSame(['order_id' => 21, 'action' => 'note', 'reason' => 'live_payment_in_test_mode'], $this->store->events['21|PAY-0001|LIVE_IGNORED']);
     }
 
     public function testLivePaymentWhileTheShopIsInTestModeIsNotedOnAnOrderWithALiveSession(): void
@@ -260,12 +264,82 @@ final class CallbackHandlerTest extends TestCase
 
     public function testLiveCallbackIsAppliedWhenTheShopIsLive(): void
     {
+        $this->store->addSession(21, new CheckoutSession('live-21', 'live', 60000, time() + 3600));
         $raw = self::body(['sandbox' => false, 'reference' => 'PAY-0001']);
         [$status, $body] = $this->post($raw, Webhook::computeSignature($raw, self::LIVE_SECRET), $this->handler(null, '', 'live'));
 
         self::assertSame(200, $status);
         self::assertSame('applied', $body['result']);
         self::assertSame('PAY-0001', $this->store->orders[21]['paid_reference']);
+    }
+
+    public function testLivePaymentForAnOrderWithoutALiveSessionIsNotedNotApplied(): void
+    {
+        // The shop is live, but it never sent this order to CoolPay in live mode: the payment belongs to another
+        // session with the same merchant_ref (for example a copy of the shop with the same prefix and account).
+        $raw = self::body(['sandbox' => false, 'reference' => 'PAY-0002']);
+        $live = $this->handler(null, '', 'live');
+
+        [$status, $body] = $this->post($raw, Webhook::computeSignature($raw, self::LIVE_SECRET), $live);
+        $this->post($raw, Webhook::computeSignature($raw, self::LIVE_SECRET), $live);
+
+        self::assertSame(200, $status);
+        self::assertSame(['received' => true, 'result' => 'ignored'], $body);
+        self::assertSame(OrderSnapshot::STATE_AWAITING, $this->store->orders[21]['state']);
+        self::assertNull($this->store->orders[21]['paid_reference']);
+        self::assertSame([], $this->store->calls);
+        self::assertCount(1, $this->store->notes[21], 'one note per reference');
+        self::assertStringContainsString('pembayaran live PAY-0002 sebesar Rp 60.000 masuk untuk nomor pesanan ini, tetapi toko ini tidak pernah membuat sesi pembayaran live', $this->store->notes[21][0]);
+        self::assertSame('no_live_session', $this->store->events['21|PAY-0002|LIVE_IGNORED']['reason']);
+        self::assertArrayNotHasKey('21|PAY-0002|PAID', $this->store->events);
+    }
+
+    public function testSandboxPaymentForAnOrderWithoutASandboxSessionIsOnlyLogged(): void
+    {
+        $this->store->sessions[21] = [];
+
+        [$status, $body] = $this->post(self::body());
+
+        self::assertSame(200, $status);
+        self::assertSame(['received' => true, 'result' => 'ignored'], $body);
+        self::assertNull($this->store->orders[21]['paid_reference']);
+        self::assertArrayNotHasKey(21, $this->store->notes);
+        self::assertSame([], $this->store->events);
+        self::assertStringContainsString('the order has no checkout session in that mode', end($this->logs)[1]);
+    }
+
+    public function testPaymentLinkAndOpenCodeCallbacksAreAnsweredButNeverApplied(): void
+    {
+        // The plugin only creates checkout sessions; links and open payment codes of the same account are not orders.
+        foreach ([['payment_link_id' => 'pl_123', 'payment_link_code' => 'ABC'], ['payment_type' => 'open', 'parent_reference' => 'OPN-1']] as $i => $extra) {
+            [$status, $body] = $this->post(self::body($extra + ['reference' => 'TEST-08' . $i]));
+
+            self::assertSame(200, $status);
+            self::assertSame(['received' => true, 'result' => 'not_checkout'], $body);
+        }
+        self::assertSame(OrderSnapshot::STATE_AWAITING, $this->store->orders[21]['state']);
+        self::assertNull($this->store->orders[21]['paid_reference']);
+        self::assertSame([], $this->store->calls);
+        self::assertSame([], $this->store->events);
+        self::assertArrayNotHasKey(21, $this->store->notes, 'sandbox: log only');
+        self::assertStringContainsString('payment link or an open payment code', end($this->logs)[1]);
+
+        // A live one is real money: noted once on the order with that merchant_ref, never applied.
+        $raw = self::body(['payment_link_id' => 'pl_456', 'sandbox' => false, 'reference' => 'PAY-0003']);
+        [, $body] = $this->post($raw, Webhook::computeSignature($raw, self::LIVE_SECRET), $this->handler(null, '', 'live'));
+        self::assertSame('not_checkout', $body['result']);
+        self::assertNull($this->store->orders[21]['paid_reference']);
+        self::assertStringContainsString('masuk lewat link pembayaran atau kode bayar', $this->store->notes[21][0]);
+        self::assertSame('not_checkout_payment', $this->store->events['21|PAY-0003|LIVE_IGNORED']['reason']);
+    }
+
+    public function testMerchantRefIsMatchedExactly(): void
+    {
+        [$status, $body] = $this->post(self::body(['merchant_ref' => 'ps-21']));
+
+        self::assertSame(200, $status);
+        self::assertSame('unknown_order', $body['result']);
+        self::assertNull($this->store->orders[21]['paid_reference']);
     }
 
     public function testSandboxFlagThatDisagreesWithTheVerifyingSecretIsIgnored(): void
@@ -374,6 +448,24 @@ final class CallbackHandlerTest extends TestCase
         self::assertSame(500, $status);
         self::assertSame(['error' => 'processing_failed'], $body);
         self::assertSame([], $this->store->events);
+    }
+
+    public function testALivePaymentThatCannotBeNotedGets500SoCoolPayRetries(): void
+    {
+        // The note is the only trace staff get of that money: a busy order or a database fault must not answer 200.
+        $raw = self::body(['sandbox' => false, 'reference' => 'PAY-0009']);
+        $this->store->lockAvailable = false;
+
+        [$status, $body] = $this->post($raw, Webhook::computeSignature($raw, self::LIVE_SECRET));
+
+        self::assertSame(500, $status);
+        self::assertSame(['error' => 'processing_failed'], $body);
+        self::assertArrayNotHasKey(21, $this->store->notes);
+
+        $this->store->lockAvailable = true;
+        [$status] = $this->post($raw, Webhook::computeSignature($raw, self::LIVE_SECRET));
+        self::assertSame(200, $status);
+        self::assertCount(1, $this->store->notes[21]);
     }
 
     public function testOnlyPostWithAConfiguredSecretIsAccepted(): void

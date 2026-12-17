@@ -100,16 +100,22 @@ final class Repository
      */
     public function findByOrderId(int $orderId): ?array
     {
-        $row = $this->db->getRow('SELECT * FROM `' . _DB_PREFIX_ . self::ORDER_TABLE . '` WHERE `id_order` = ' . (int) $orderId, false);
-
-        return is_array($row) && $row !== [] ? $row : null;
+        return $this->row('SELECT * FROM `' . _DB_PREFIX_ . self::ORDER_TABLE . '` WHERE `id_order` = ' . (int) $orderId);
     }
 
+    /** Exact match: the merchant_ref column ignores letter case, CoolPay does not. */
     public function findOrderIdByMerchantRef(string $merchantRef): ?int
     {
-        $id = $this->db->getValue('SELECT `id_order` FROM `' . _DB_PREFIX_ . self::ORDER_TABLE . "` WHERE `merchant_ref` = '" . pSQL($merchantRef) . "'", false);
+        $ref = pSQL($merchantRef);
+        $id = $this->value('SELECT `id_order` FROM `' . _DB_PREFIX_ . self::ORDER_TABLE . "` WHERE `merchant_ref` = '" . $ref . "' AND BINARY `merchant_ref` = '" . $ref . "'");
 
         return $id ? (int) $id : null;
+    }
+
+    /** Whether a PrestaShop order row exists (to tell a deleted order from one that failed to load). */
+    public function orderExists(int $orderId): bool
+    {
+        return (bool) $this->value('SELECT 1 FROM `' . _DB_PREFIX_ . 'orders` WHERE `id_order` = ' . (int) $orderId);
     }
 
     /**
@@ -121,7 +127,7 @@ final class Repository
     public function create(int $orderId, int $shopId, string $merchantRef, string $orderReference, int $amount): bool
     {
         $now = date('Y-m-d H:i:s');
-        $this->db->insert(self::ORDER_TABLE, [
+        $this->ok($this->db->insert(self::ORDER_TABLE, [
             'id_order' => $orderId,
             'id_shop' => $shopId,
             'merchant_ref' => pSQL($merchantRef),
@@ -130,7 +136,7 @@ final class Repository
             'session_attempt' => 0,
             'date_add' => $now,
             'date_upd' => $now,
-        ], false, true, \Db::INSERT_IGNORE);
+        ], false, true, \Db::INSERT_IGNORE));
         $row = $this->findByOrderId($orderId);
 
         return $row !== null && (string) $row['merchant_ref'] !== '';
@@ -138,38 +144,38 @@ final class Repository
 
     public function updateAmount(int $orderId, int $amount): void
     {
-        $this->db->update(self::ORDER_TABLE, ['amount' => $amount, 'date_upd' => date('Y-m-d H:i:s')], '`id_order` = ' . (int) $orderId);
+        $this->ok($this->db->update(self::ORDER_TABLE, ['amount' => $amount, 'date_upd' => date('Y-m-d H:i:s')], '`id_order` = ' . (int) $orderId));
     }
 
     /**
      * Stores a new session: it joins the order's session list, and becomes the current one (the one the payment page
-     * reuses) unless a session of a later attempt is already current. Plain atomic statements, no lock needed.
+     * reuses) unless a session of a later attempt is already current. Called under the order lock.
      */
-    public function saveSession(int $orderId, string $sessionId, string $token, int $amount, int $expiresAt, int $attempt, string $mode): void
+    public function storeSession(int $orderId, CheckoutSession $session, string $token): void
     {
-        $this->addSession($orderId, new CheckoutSession($sessionId, $mode, $amount, $expiresAt, $attempt));
-        $this->db->update(self::ORDER_TABLE, [
-            'session_id' => pSQL($sessionId),
+        $this->addSession($orderId, $session);
+        $this->ok($this->db->update(self::ORDER_TABLE, [
+            'session_id' => pSQL($session->id),
             'session_token' => pSQL($token),
-            'session_amount' => $amount,
-            'session_expires_at' => $expiresAt,
-            'session_attempt' => $attempt,
-            'session_mode' => pSQL($mode),
+            'session_amount' => $session->amount,
+            'session_expires_at' => $session->expiresAt,
+            'session_attempt' => $session->attempt,
+            'session_mode' => pSQL($session->mode),
             'date_upd' => date('Y-m-d H:i:s'),
-        ], '`id_order` = ' . (int) $orderId . ' AND `session_attempt` <= ' . (int) $attempt);
+        ], '`id_order` = ' . (int) $orderId . ' AND `session_attempt` <= ' . (int) $session->attempt));
     }
 
     /** Remembers the highest attempt number used, also when its key gave no session. */
     public function bumpAttempt(int $orderId, int $attempt): void
     {
-        $this->db->execute('UPDATE `' . _DB_PREFIX_ . self::ORDER_TABLE . '` SET `session_attempt` = GREATEST(`session_attempt`, ' . (int) $attempt . ')
-            WHERE `id_order` = ' . (int) $orderId);
+        $this->ok($this->db->execute('UPDATE `' . _DB_PREFIX_ . self::ORDER_TABLE . '` SET `session_attempt` = GREATEST(`session_attempt`, ' . (int) $attempt . ')
+            WHERE `id_order` = ' . (int) $orderId));
     }
 
     public function addSession(int $orderId, CheckoutSession $session): void
     {
         $now = date('Y-m-d H:i:s');
-        $this->db->insert(self::SESSION_TABLE, [
+        $this->ok($this->db->insert(self::SESSION_TABLE, [
             'id_order' => $orderId,
             'session_id' => pSQL($session->id),
             'mode' => pSQL($session->mode),
@@ -179,12 +185,12 @@ final class Repository
             'status' => pSQL($session->status),
             'date_add' => $now,
             'date_upd' => $now,
-        ], false, true, \Db::INSERT_IGNORE);
+        ], false, true, \Db::INSERT_IGNORE));
     }
 
     /**
      * Every session of the order, oldest first. The current session of the order row is added to the list when it
-     * is missing there (rows written before the session list existed).
+     * is missing there.
      *
      * @return list<CheckoutSession>
      */
@@ -200,10 +206,10 @@ final class Repository
                 (int) $order['session_attempt']
             ));
         }
-        $rows = $this->db->executeS('SELECT * FROM `' . _DB_PREFIX_ . self::SESSION_TABLE . '` WHERE `id_order` = ' . (int) $orderId
-            . ' ORDER BY `id_coolpay_session` ASC', true, false);
         $sessions = [];
-        foreach (is_array($rows) ? $rows : [] as $row) {
+        $rows = $this->rows('SELECT * FROM `' . _DB_PREFIX_ . self::SESSION_TABLE . '` WHERE `id_order` = ' . (int) $orderId
+            . ' ORDER BY `id_coolpay_session` ASC');
+        foreach ($rows as $row) {
             $sessions[] = new CheckoutSession(
                 (string) $row['session_id'],
                 (string) $row['mode'],
@@ -217,29 +223,40 @@ final class Repository
         return $sessions;
     }
 
+    public function currentSessionId(int $orderId): ?string
+    {
+        $id = $this->value('SELECT `session_id` FROM `' . _DB_PREFIX_ . self::ORDER_TABLE . '` WHERE `id_order` = ' . (int) $orderId);
+
+        return is_string($id) && $id !== '' ? $id : null;
+    }
+
     public function setSessionStatus(int $orderId, string $sessionId, string $status): void
     {
-        $this->db->update(self::SESSION_TABLE, ['status' => pSQL($status), 'date_upd' => date('Y-m-d H:i:s')], '`id_order` = ' . (int) $orderId . " AND `session_id` = '" . pSQL($sessionId) . "'");
+        $this->ok($this->db->update(self::SESSION_TABLE, ['status' => pSQL($status), 'date_upd' => date('Y-m-d H:i:s')], '`id_order` = ' . (int) $orderId . " AND `session_id` = '" . pSQL($sessionId) . "'"));
     }
 
     /**
-     * Atomically records the payment reference unless another one is already recorded.
+     * Atomically records the payment reference unless another one is already recorded. False only when another
+     * reference is recorded; a database fault throws (it is not a lost race).
      */
     public function claimPayment(int $orderId, string $reference, ?string $method, ?string $paidAt): bool
     {
         $ref = pSQL($reference);
-        $this->db->execute('UPDATE `' . _DB_PREFIX_ . self::ORDER_TABLE . "`
+        $this->ok($this->db->execute('UPDATE `' . _DB_PREFIX_ . self::ORDER_TABLE . "`
             SET `paid_reference` = '" . $ref . "', `paid_method` = " . ($method === null ? 'NULL' : "'" . pSQL($method) . "'") . ',
                 `paid_at` = ' . ($paidAt === null ? 'NULL' : "'" . pSQL($paidAt) . "'") . ", `date_upd` = '" . date('Y-m-d H:i:s') . "'
-            WHERE `id_order` = " . (int) $orderId . " AND (`paid_reference` IS NULL OR `paid_reference` = '" . $ref . "')");
-        $stored = $this->db->getValue('SELECT `paid_reference` FROM `' . _DB_PREFIX_ . self::ORDER_TABLE . '` WHERE `id_order` = ' . (int) $orderId, false);
+            WHERE `id_order` = " . (int) $orderId . " AND (`paid_reference` IS NULL OR `paid_reference` = '" . $ref . "')"));
+        $stored = $this->value('SELECT `paid_reference` FROM `' . _DB_PREFIX_ . self::ORDER_TABLE . '` WHERE `id_order` = ' . (int) $orderId);
+        if ($stored === false || $stored === null || $stored === '') {
+            throw new DatabaseException(sprintf('The payment of order %d was not recorded.', $orderId));
+        }
 
         return $stored === $reference;
     }
 
     public function setHoldReference(int $orderId, string $reference): void
     {
-        $this->db->update(self::ORDER_TABLE, ['hold_reference' => pSQL($reference), 'date_upd' => date('Y-m-d H:i:s')], '`id_order` = ' . (int) $orderId);
+        $this->ok($this->db->update(self::ORDER_TABLE, ['hold_reference' => pSQL($reference), 'date_upd' => date('Y-m-d H:i:s')], '`id_order` = ' . (int) $orderId));
     }
 
     /**
@@ -247,21 +264,27 @@ final class Repository
      */
     public function claimStatusCheck(int $orderId, int $now, int $interval): bool
     {
-        $this->db->execute('UPDATE `' . _DB_PREFIX_ . self::ORDER_TABLE . '` SET `last_checked_at` = ' . (int) $now . '
-            WHERE `id_order` = ' . (int) $orderId . ' AND (`last_checked_at` IS NULL OR `last_checked_at` <= ' . (int) ($now - $interval) . ')');
+        $this->ok($this->db->execute('UPDATE `' . _DB_PREFIX_ . self::ORDER_TABLE . '` SET `last_checked_at` = ' . (int) $now . '
+            WHERE `id_order` = ' . (int) $orderId . ' AND (`last_checked_at` IS NULL OR `last_checked_at` <= ' . (int) ($now - $interval) . ')'));
 
         return (int) $this->db->Affected_Rows() === 1;
     }
 
     public function isProcessed(int $orderId, string $reference, string $status): bool
     {
-        return (bool) $this->db->getValue('SELECT 1 FROM `' . _DB_PREFIX_ . self::EVENT_TABLE . '`
-            WHERE `id_order` = ' . (int) $orderId . " AND `reference` = '" . pSQL($reference) . "' AND `status` = '" . pSQL($status) . "'", false);
+        return (bool) $this->value('SELECT 1 FROM `' . _DB_PREFIX_ . self::EVENT_TABLE . '`
+            WHERE `id_order` = ' . (int) $orderId . " AND `reference` = '" . pSQL($reference) . "' AND `status` = '" . pSQL($status) . "'");
+    }
+
+    public function hasEventStatus(int $orderId, string $status): bool
+    {
+        return (bool) $this->value('SELECT 1 FROM `' . _DB_PREFIX_ . self::EVENT_TABLE . '`
+            WHERE `id_order` = ' . (int) $orderId . " AND `status` = '" . pSQL($status) . "'");
     }
 
     public function recordEvent(int $orderId, string $reference, string $status, string $event, ?int $amount, ?string $method, string $action, string $reason, string $source): void
     {
-        $this->db->insert(self::EVENT_TABLE, [
+        $this->ok($this->db->insert(self::EVENT_TABLE, [
             'id_order' => $orderId,
             'reference' => pSQL($reference),
             'status' => pSQL($status),
@@ -272,7 +295,7 @@ final class Repository
             'reason' => pSQL($reason),
             'source' => pSQL($source),
             'date_add' => date('Y-m-d H:i:s'),
-        ], true, true, \Db::INSERT_IGNORE);
+        ], true, true, \Db::INSERT_IGNORE));
     }
 
     /**
@@ -280,10 +303,8 @@ final class Repository
      */
     public function events(int $orderId, int $limit = 20): array
     {
-        $rows = $this->db->executeS('SELECT * FROM `' . _DB_PREFIX_ . self::EVENT_TABLE . '` WHERE `id_order` = ' . (int) $orderId
-            . ' ORDER BY `id_coolpay_event` DESC LIMIT ' . (int) $limit, true, false);
-
-        return is_array($rows) ? $rows : [];
+        return $this->rows('SELECT * FROM `' . _DB_PREFIX_ . self::EVENT_TABLE . '` WHERE `id_order` = ' . (int) $orderId
+            . ' ORDER BY `id_coolpay_event` DESC LIMIT ' . (int) $limit);
     }
 
     /**
@@ -295,7 +316,7 @@ final class Repository
      */
     public function awaitingForStatusCheck(int $awaitingStateId, string $since, int $limit, string $mode, int $shopId): array
     {
-        $rows = $this->db->executeS('SELECT c.* FROM `' . _DB_PREFIX_ . self::ORDER_TABLE . '` c
+        return $this->rows('SELECT c.* FROM `' . _DB_PREFIX_ . self::ORDER_TABLE . '` c
             INNER JOIN `' . _DB_PREFIX_ . 'orders` o ON o.`id_order` = c.`id_order`
             WHERE o.`current_state` = ' . (int) $awaitingStateId . '
               AND c.`id_shop` = ' . (int) $shopId . "
@@ -305,19 +326,78 @@ final class Repository
                 SELECT 1 FROM `" . _DB_PREFIX_ . self::SESSION_TABLE . "` s
                 WHERE s.`id_order` = c.`id_order` AND s.`mode` = '" . pSQL($mode) . "'))
             ORDER BY c.`last_checked_at` IS NULL DESC, c.`last_checked_at` ASC
-            LIMIT " . (int) $limit, true, false);
-
-        return is_array($rows) ? $rows : [];
+            LIMIT " . (int) $limit);
     }
 
     public function lock(int $orderId, int $timeout = self::LOCK_TIMEOUT_SECONDS): bool
     {
-        return (string) $this->db->getValue("SELECT GET_LOCK('" . pSQL(self::lockName($orderId)) . "', " . (int) $timeout . ')', false) === '1';
+        return (string) $this->value("SELECT GET_LOCK('" . pSQL(self::lockName($orderId)) . "', " . (int) $timeout . ')') === '1';
     }
 
+    /** Never throws: it runs in finally blocks, and the server releases the lock with the connection anyway. */
     public function unlock(int $orderId): void
     {
         $this->db->getValue("SELECT RELEASE_LOCK('" . pSQL(self::lockName($orderId)) . "')", false);
+    }
+
+    // PrestaShop's Db only throws when _PS_DEBUG_SQL_ is on; in production a failed query returns false, which would
+    // read as "no row" or "lost race". These helpers turn every database fault into an exception, so a callback is
+    // answered 5xx and retried instead of 200.
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    private function row(string $sql): ?array
+    {
+        $row = $this->db->getRow($sql, false);
+        $this->failOnError();
+
+        return is_array($row) && $row !== [] ? $row : null;
+    }
+
+    /**
+     * @return mixed false when there is no row
+     */
+    private function value(string $sql)
+    {
+        $value = $this->db->getValue($sql, false);
+        $this->failOnError();
+
+        return $value;
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    private function rows(string $sql): array
+    {
+        $rows = $this->db->executeS($sql, true, false);
+        $this->failOnError();
+        if (!is_array($rows)) {
+            throw new DatabaseException('A CoolPay query returned no result.');
+        }
+
+        return array_values($rows);
+    }
+
+    /**
+     * @param mixed $result
+     */
+    private function ok($result): void
+    {
+        if ($result === false) {
+            $this->failOnError();
+            throw new DatabaseException('A CoolPay database write failed.');
+        }
+        $this->failOnError();
+    }
+
+    private function failOnError(): void
+    {
+        $number = (int) $this->db->getNumberError();
+        if ($number !== 0) {
+            throw new DatabaseException(sprintf('Database error %d: %s', $number, (string) $this->db->getMsgError()));
+        }
     }
 
     private static function lockName(int $orderId): string

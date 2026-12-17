@@ -23,6 +23,7 @@ use CoolPay\Exception\CoolPayException;
 use CoolPay\Exception\NetworkException;
 use CoolPay\Exception\PermissionException;
 use CoolPay\Exception\RateLimitException;
+use CoolPay\PrestaShop\Adapter\DatabaseException;
 use CoolPay\PrestaShop\Adapter\PrestaShopOrderStore;
 use CoolPay\PrestaShop\Adapter\Repository;
 use CoolPay\PrestaShop\Adapter\SessionService;
@@ -30,6 +31,7 @@ use CoolPay\PrestaShop\Logger;
 use CoolPay\PrestaShop\OrderSnapshot;
 use CoolPay\PrestaShop\PaymentProcessor;
 use CoolPay\PrestaShop\SessionCreator;
+use CoolPay\PrestaShop\SessionRecorder;
 use CoolPay\PrestaShop\Settings;
 use CoolPay\PrestaShop\StatusChecker;
 use CoolPay\Util\Money;
@@ -56,6 +58,8 @@ class Coolpay extends PaymentModule
     public const CONFIG_CRON_LAST_RUN = 'COOLPAY_CRON_LAST_RUN';
     /** JSON {code, reference, at}: the last verified callback that carried another merchant code. */
     public const CONFIG_MERCHANT_CODE_NOTICE = 'COOLPAY_MERCHANT_CODE_NOTICE';
+    /** The shop address when its first checkout session was made: a copy of the shop at another address is warned. */
+    public const CONFIG_SHOP_URL = 'COOLPAY_SHOP_URL';
 
     /** The settings page warns when the cron has not run for longer than this. */
     public const CRON_STALE_SECONDS = 3600;
@@ -80,6 +84,7 @@ class Coolpay extends PaymentModule
         self::CONFIG_CHECKOUT_ENABLED,
         self::CONFIG_CRON_LAST_RUN,
         self::CONFIG_MERCHANT_CODE_NOTICE,
+        self::CONFIG_SHOP_URL,
     ];
 
     /** Settings field names of the key pairs, by mode. */
@@ -329,7 +334,14 @@ class Coolpay extends PaymentModule
             return $client->checkoutSessions->create($params, ['idempotency_key' => $key]);
         }, $this->logger());
 
-        return new SessionService($creator, $this->repository(), $settings, $this->logger(), $this->statusChecker($settings, true));
+        return new SessionService(
+            $creator,
+            $this->repository(),
+            $settings,
+            $this->logger(),
+            $this->statusChecker($settings, true),
+            new SessionRecorder($this->orderStore(), $this->logger())
+        );
     }
 
     public function awaitingStateId(): int
@@ -386,13 +398,19 @@ class Coolpay extends PaymentModule
     {
         $first = PrestaShopOrderStore::group($order)[0];
         $merchantRef = $this->settings()->merchantRef((int) $first->id);
-        $registered = $this->repository()->create(
-            (int) $first->id,
-            (int) $first->id_shop,
-            $merchantRef,
-            (string) $first->reference,
-            PrestaShopOrderStore::groupTotal($first)
-        );
+        try {
+            $registered = $this->repository()->create(
+                (int) $first->id,
+                (int) $first->id_shop,
+                $merchantRef,
+                (string) $first->reference,
+                PrestaShopOrderStore::groupTotal($first)
+            );
+        } catch (DatabaseException $e) {
+            $this->logger()->error(sprintf('Order %d could not be registered for CoolPay: %s', (int) $first->id, $e->getMessage()), (int) $first->id);
+
+            return false;
+        }
         if (!$registered) {
             $this->logger()->error(sprintf(
                 'Order %d could not be registered for CoolPay: merchant_ref %s already belongs to another order. Check the order number prefix.',
@@ -609,6 +627,7 @@ class Coolpay extends PaymentModule
         }
         $output .= $this->cronWarning();
         $output .= $this->merchantCodeWarning($settings);
+        $output .= $this->shopCopyWarning();
 
         return $output . $this->renderForm();
     }
@@ -644,6 +663,47 @@ class Coolpay extends PaymentModule
             date('Y-m-d H:i:s', (int) $notice['at']),
             Tools::safeOutput((string) $notice['code']),
             Tools::safeOutput($settings->merchantCode())
+        ));
+    }
+
+    /**
+     * Records the shop address with its first checkout session (called when the payment page hands out a session).
+     */
+    public function rememberShopUrl(): void
+    {
+        if ((string) Configuration::get(self::CONFIG_SHOP_URL) === '') {
+            Configuration::updateValue(self::CONFIG_SHOP_URL, $this->currentShopUrl());
+        }
+    }
+
+    private function currentShopUrl(): string
+    {
+        return (string) $this->context->shop->getBaseURL(true);
+    }
+
+    /** Scheme, letter case and a trailing slash do not make another shop. */
+    private static function comparableUrl(string $url): string
+    {
+        return rtrim(strtolower((string) preg_replace('#^[a-z][a-z0-9+.-]*://#i', '', trim($url, " \t\n\r\0\x0B"))), '/');
+    }
+
+    /**
+     * A warning when this shop runs at another address than where its first checkout session was made: a staging
+     * copy or clone shares the order number prefix and keys of the original, so its order numbers can collide in the
+     * same CoolPay account. Saving the settings records the current address.
+     */
+    private function shopCopyWarning(): string
+    {
+        $recorded = (string) Configuration::get(self::CONFIG_SHOP_URL);
+        $current = $this->currentShopUrl();
+        if ($recorded === '' || self::comparableUrl($recorded) === self::comparableUrl($current)) {
+            return '';
+        }
+
+        return $this->displayWarning(sprintf(
+            $this->l('This shop now runs at %s, but its first CoolPay checkout session was made at %s. If this is a copy of the shop (staging, test, or a clone), it shares the order number prefix and the keys of the original shop, so its order numbers can collide with those of the original in the same CoolPay account: give this copy its own order number prefix or its own CoolPay account. If the shop has really moved, save the settings once to record the new address.'),
+            Tools::safeOutput($current),
+            Tools::safeOutput($recorded)
         ));
     }
 
@@ -738,6 +798,8 @@ class Coolpay extends PaymentModule
             Configuration::updateValue($field, $value);
         }
         Configuration::updateValue(self::CONFIG_MODE, $mode);
+        // Saving the settings at this address confirms it (a moved shop, or a copy that got its own prefix or keys).
+        Configuration::updateValue(self::CONFIG_SHOP_URL, $this->currentShopUrl());
         Configuration::updateValue(self::CONFIG_CHECKOUT_ENABLED, (int) (bool) Tools::getValue(self::CONFIG_CHECKOUT_ENABLED));
         Configuration::updateValue(self::CONFIG_METHODS, json_encode($methods));
         Configuration::updateValue(self::CONFIG_SESSION_TTL, (int) $ttlInput);

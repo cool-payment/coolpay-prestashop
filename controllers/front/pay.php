@@ -61,9 +61,11 @@ class CoolpayPayModuleFrontController extends ModuleFrontController
                 try {
                     $session = $this->module->sessionService($settings)->ensure($order);
                     if ($session === null) {
-                        // A stored session was paid meanwhile (its callback had not arrived yet).
+                        // The order no longer awaits payment: a stored session was paid (its callback had not
+                        // arrived yet), or the order changed while the new session was made. Show its real state.
                         Tools::redirect($this->module->confirmationUrl($order));
                     }
+                    $this->module->rememberShopUrl();
                     $this->view['coolpay_token'] = $session['token'];
                 } catch (CoolPayException $e) {
                     $this->module->logger()->error('Checkout session for order ' . $order->id . ' failed: ' . $e->getMessage(), (int) $order->id);

@@ -90,6 +90,72 @@ final class StatusCheckerTest extends TestCase
         self::assertSame(CheckoutSession::COMPLETED, $this->store->sessions[31][0]->status);
     }
 
+    public function testAPaymentWhoseApplicationFailedIsReadAgainAndTheOrderIsNeverCancelled(): void
+    {
+        // The only session ended by its stored time, but CoolPay says it was paid. The first check cannot take the
+        // order lock (a callback holds it): the payment is not recorded and the session must not count as ended.
+        $this->session('sess-1', -7200);
+        $this->answer('sess-1', 'completed', self::paidBill('TEST-0020'));
+        $this->store->lockAvailable = false;
+
+        try {
+            $this->checker()->checkOrder(31, 'PS-31', 'sandbox', self::NOW);
+            self::fail('the lock failure must reach the caller');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('Could not lock order 31', $e->getMessage());
+        }
+        self::assertSame(CheckoutSession::OPEN, $this->store->sessions[31][0]->status, 'not completed before the payment is recorded');
+        self::assertSame(OrderSnapshot::STATE_AWAITING, $this->store->orders[31]['state']);
+
+        // The customer's next poll: the session is read again and the payment applied; the order is never cancelled.
+        $this->store->lockAvailable = true;
+        $this->reads = [];
+        $result = $this->checker()->checkOrder(31, 'PS-31', 'sandbox', self::NOW + 10);
+
+        self::assertSame(['sess-1'], $this->reads);
+        self::assertSame('applied', $result['result']);
+        self::assertSame(OrderSnapshot::STATE_PAID, $this->store->orders[31]['state']);
+        self::assertSame('TEST-0020', $this->store->orders[31]['paid_reference']);
+        self::assertSame(CheckoutSession::COMPLETED, $this->store->sessions[31][0]->status);
+        self::assertNotContains('cancel', $this->store->calls);
+
+        // And later checks never cancel it either.
+        self::assertNull($this->checker()->checkOrder(31, 'PS-31', 'sandbox', self::NOW + 86400));
+        self::assertSame(OrderSnapshot::STATE_PAID, $this->store->orders[31]['state']);
+    }
+
+    public function testAnAwaitingOrderWithACompletedSessionIsNeverCancelled(): void
+    {
+        // A completed session means a recorded payment; an order that still awaits payment with one (staff moved it
+        // back, for example) is left to staff.
+        $this->store->addSession(31, new CheckoutSession('sess-1', 'sandbox', 135000, self::NOW - 7200, 1, CheckoutSession::COMPLETED));
+        $this->session('sess-2', -7200);
+        $this->answer('sess-2', 'expired');
+
+        self::assertNull($this->checker()->checkOrder(31, 'PS-31', 'sandbox', self::NOW));
+        self::assertSame(OrderSnapshot::STATE_AWAITING, $this->store->orders[31]['state']);
+        self::assertSame([], $this->store->events);
+    }
+
+    public function testAnOrderWithANotedLivePaymentIsNeverCancelledAutomatically(): void
+    {
+        // A live payment was noted on the order (the shop was in test mode): staff decide, the cron does not cancel.
+        $this->store->events['31|PAY-0005|LIVE_IGNORED'] = ['order_id' => 31, 'action' => 'note', 'reason' => 'live_payment_in_test_mode'];
+        $this->session('sess-1', -7200);
+        $this->answer('sess-1', 'expired');
+
+        $result = $this->checker()->checkOrder(31, 'PS-31', 'sandbox', self::NOW);
+        $this->checker()->checkOrder(31, 'PS-31', 'sandbox', self::NOW + 600);
+
+        self::assertSame('applied', $result['result']);
+        self::assertSame('note', $result['action']);
+        self::assertSame('live_payment_noted', $result['reason']);
+        self::assertSame(OrderSnapshot::STATE_AWAITING, $this->store->orders[31]['state']);
+        self::assertNotContains('cancel', $this->store->calls);
+        self::assertCount(1, $this->store->notes[31], 'one note');
+        self::assertStringContainsString('tidak dibatalkan otomatis karena ada pembayaran live', $this->store->notes[31][0]);
+    }
+
     public function testAnOpenSessionWithAFailedBillChangesNothing(): void
     {
         $this->session('sess-1', 3600);

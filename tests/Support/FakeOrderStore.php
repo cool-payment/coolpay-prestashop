@@ -22,6 +22,12 @@ final class FakeOrderStore implements OrderStore
     /** @var array<int, list<CheckoutSession>> */
     public $sessions = [];
 
+    /** @var array<int, array{id: string, token: string, attempt: int}> the current session of each order */
+    public $current = [];
+
+    /** @var callable|null runs at the start of snapshot(), to simulate a concurrent request */
+    public $beforeSnapshot;
+
     /** @var array<int, list<string>> */
     public $notes = [];
 
@@ -55,7 +61,38 @@ final class FakeOrderStore implements OrderStore
 
     public function addSession(int $orderId, CheckoutSession $session): void
     {
+        foreach ($this->sessions[$orderId] ?? [] as $known) {
+            if ($known->id === $session->id) {
+                return;
+            }
+        }
         $this->sessions[$orderId][] = $session;
+    }
+
+    public function storeSession(int $orderId, CheckoutSession $session, string $token): void
+    {
+        $this->addSession($orderId, $session);
+        if (!isset($this->current[$orderId]) || $this->current[$orderId]['attempt'] <= $session->attempt) {
+            $this->current[$orderId] = ['id' => $session->id, 'token' => $token, 'attempt' => $session->attempt];
+        }
+        $this->calls[] = 'storeSession:' . $session->id;
+    }
+
+    public function currentSessionId(int $orderId): ?string
+    {
+        return $this->current[$orderId]['id'] ?? null;
+    }
+
+    public function hasEventStatus(int $orderId, string $status): bool
+    {
+        foreach (array_keys($this->events) as $key) {
+            [$id, , $recorded] = explode('|', $key);
+            if ((int) $id === $orderId && $recorded === $status) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public function findOrderId(string $merchantRef): ?int
@@ -86,6 +123,9 @@ final class FakeOrderStore implements OrderStore
 
     public function snapshot(int $orderId): OrderSnapshot
     {
+        if ($this->beforeSnapshot !== null) {
+            ($this->beforeSnapshot)($this);
+        }
         $order = $this->orders[$orderId];
         if ($order['deleted']) {
             throw new OrderUnavailableException('the order no longer exists.');

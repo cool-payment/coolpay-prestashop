@@ -40,7 +40,22 @@ interface OrderStore
      */
     public function sessions(int $orderId): array;
 
-    /** Stores what CoolPay said about a session of the order (CheckoutSession::OPEN, COMPLETED, or EXPIRED). */
+    /** Adds a session to the order's list; a session already in the list is kept as it is. */
+    public function addSession(int $orderId, CheckoutSession $session): void;
+
+    /**
+     * Stores a new session with its token: it joins the order's list and becomes the current one (the one the
+     * payment page reuses) unless a session of a later attempt is already current. Call it while holding the lock.
+     */
+    public function storeSession(int $orderId, CheckoutSession $session, string $token): void;
+
+    /** The id of the order's current session (the one the payment page reuses), or null when it has none. */
+    public function currentSessionId(int $orderId): ?string;
+
+    /**
+     * Stores what CoolPay said about a session of the order (CheckoutSession::OPEN, COMPLETED, or EXPIRED).
+     * COMPLETED only after the payment of that session was recorded for the order.
+     */
     public function setSessionStatus(int $orderId, string $sessionId, string $status): void;
 
     /**
@@ -48,6 +63,9 @@ interface OrderStore
      * references are unique per merchant account, and a shop can move to another account (TEST-0001 again).
      */
     public function isProcessed(int $orderId, string $reference, string $status): bool;
+
+    /** Whether any event with this status was recorded for the order (for example a noted live payment). */
+    public function hasEventStatus(int $orderId, string $status): bool;
 
     /** Remembers that this (reference, status) pair was processed for the order, with the action taken. */
     public function recordEvent(int $orderId, PaymentEvent $event, string $action, string $reason): void;

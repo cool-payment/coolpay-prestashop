@@ -12,12 +12,15 @@ if (!defined('_PS_VERSION_')) {
     exit;
 }
 
+use CoolPay\PrestaShop\Adapter\EarlyResponse;
+use CoolPay\PrestaShop\Adapter\OrderMails;
 use CoolPay\PrestaShop\CallbackHandler;
 use CoolPay\PrestaShop\MerchantCode;
 use CoolPay\PrestaShop\PaymentEvent;
 
 /**
- * Payment callbacks from CoolPay (server to server). The signature is checked on the raw body.
+ * Payment callbacks from CoolPay (server to server). The signature is checked on the raw body. The order state changes
+ * under the order lock; the customer e-mails of that change are sent after the answer has gone out.
  */
 class CoolpayCallbackModuleFrontController extends ModuleFrontController
 {
@@ -46,6 +49,7 @@ class CoolpayCallbackModuleFrontController extends ModuleFrontController
 
         $module = $this->module;
         $settings = $module->settings();
+        OrderMails::defer();
         $handler = new CallbackHandler(static function () use ($module) {
             return $module->processor();
         }, $settings->callbackSecrets(), $settings->mode(), $module->logger());
@@ -74,10 +78,8 @@ class CoolpayCallbackModuleFrontController extends ModuleFrontController
             }
         }
 
-        http_response_code($status);
-        header('Content-Type: application/json; charset=utf-8');
-        header('Cache-Control: no-store');
-        echo json_encode($body);
+        EarlyResponse::send($status, (string) json_encode($body));
+        OrderMails::send();
         exit;
     }
 }

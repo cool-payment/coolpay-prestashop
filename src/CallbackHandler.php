@@ -30,6 +30,9 @@ final class CallbackHandler
 
     public const RESULT_IGNORED_MODE = 'ignored';
 
+    /** A payment from a payment link or an open payment code: answered, logged, never applied. */
+    public const RESULT_NOT_CHECKOUT = 'not_checkout';
+
     /** @var callable(): PaymentProcessor */
     private $processorFactory;
 
@@ -123,6 +126,21 @@ final class CallbackHandler
 
             return [200, ['received' => true, 'result' => self::RESULT_IGNORED_MODE]];
         }
+        if ($event->isFromLinkOrOpenCode()) {
+            // This module only creates checkout sessions. A payment link or an open payment code of the same account
+            // can carry any merchant_ref, so its payment is never taken as the payment of an order.
+            $this->logger->warning(sprintf(
+                'Callback %s %s (%s) ignored: it comes from a payment link or an open payment code, not from a checkout session of this module.',
+                $event->type,
+                $event->reference,
+                $mode
+            ));
+            if ($mode === Settings::MODE_LIVE && $event->isSuccess() && !$this->noteLivePayment($event, PaymentProcessor::LIVE_NOT_CHECKOUT)) {
+                return [500, ['error' => 'processing_failed']];
+            }
+
+            return [200, ['received' => true, 'result' => self::RESULT_NOT_CHECKOUT]];
+        }
         if ($mode !== $this->activeMode) {
             $this->logger->warning(sprintf(
                 'Callback %s %s (%s) ignored: the shop works in %s mode. No order was changed.',
@@ -131,15 +149,9 @@ final class CallbackHandler
                 $mode,
                 $this->activeMode
             ));
-            if ($mode === Settings::MODE_LIVE && $event->isSuccess()) {
-                // Real money came in while the shop is in test mode: staff must see it on the order, not only in a
-                // log. Best effort: the answer stays 200 so the callback queue keeps moving.
-                $event->sandbox = false;
-                try {
-                    ($this->processorFactory)()->noteIgnoredLivePayment($event);
-                } catch (\Throwable $e) {
-                    $this->logger->error(sprintf('Live payment %s could not be noted: %s', $event->reference, $e->getMessage()));
-                }
+            // Real money came in while the shop is in test mode: staff must see it on the order, not only in a log.
+            if ($mode === Settings::MODE_LIVE && $event->isSuccess() && !$this->noteLivePayment($event, PaymentProcessor::LIVE_TEST_MODE)) {
+                return [500, ['error' => 'processing_failed']];
             }
 
             return [200, ['received' => true, 'result' => self::RESULT_IGNORED_MODE]];
@@ -157,6 +169,24 @@ final class CallbackHandler
         }
 
         return [200, ['received' => true, 'result' => $outcome['result']]];
+    }
+
+    /**
+     * A staff note for a verified live payment that is not applied. False when it could not be made (order busy,
+     * database fault): the callback is then answered 5xx and comes again (the note is made once per reference).
+     */
+    private function noteLivePayment(PaymentEvent $event, string $reason): bool
+    {
+        $event->sandbox = false;
+        try {
+            ($this->processorFactory)()->noteIgnoredLivePayment($event, $reason);
+
+            return true;
+        } catch (\Throwable $e) {
+            $this->logger->error(sprintf('Live payment %s could not be noted: %s', $event->reference, $e->getMessage()));
+
+            return false;
+        }
     }
 
     public function lastEvent(): ?PaymentEvent

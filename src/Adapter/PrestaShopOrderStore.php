@@ -49,9 +49,11 @@ final class PrestaShopOrderStore implements OrderStore
         return $this->repository->lock($orderId);
     }
 
+    /** Releases the lock, then sends the e-mails of the state changes made under it (unless deferred). */
     public function unlock(int $orderId): void
     {
         $this->repository->unlock($orderId);
+        OrderMails::afterUnlock();
     }
 
     public function snapshot(int $orderId): OrderSnapshot
@@ -59,7 +61,15 @@ final class PrestaShopOrderStore implements OrderStore
         $row = $this->repository->findByOrderId($orderId);
         $order = new \Order($orderId);
         if ($row === null || !\Validate::isLoadedObject($order)) {
+            // Deleted is permanent (answered 200); an order that exists but did not load is a fault to retry.
+            if ($row !== null && $this->repository->orderExists($orderId)) {
+                throw new DatabaseException(sprintf('Order %d exists but could not be loaded.', $orderId));
+            }
             throw new OrderUnavailableException('the order no longer exists in PrestaShop.');
+        }
+        $currency = self::currencyOf($order);
+        if ($currency === '' && (int) \Db::getInstance()->getNumberError() !== 0) {
+            throw new DatabaseException(sprintf('The currency of order %d could not be loaded.', $orderId));
         }
         try {
             $amount = self::groupTotal($order);
@@ -73,13 +83,33 @@ final class PrestaShopOrderStore implements OrderStore
             $this->stateOf((int) $order->current_state),
             $amount,
             $row['paid_reference'] !== null && $row['paid_reference'] !== '' ? (string) $row['paid_reference'] : null,
-            self::currencyOf($order)
+            $currency
         );
     }
 
     public function sessions(int $orderId): array
     {
         return $this->repository->sessions($orderId);
+    }
+
+    public function addSession(int $orderId, CheckoutSession $session): void
+    {
+        $this->repository->addSession($orderId, $session);
+    }
+
+    public function storeSession(int $orderId, CheckoutSession $session, string $token): void
+    {
+        $this->repository->storeSession($orderId, $session, $token);
+    }
+
+    public function currentSessionId(int $orderId): ?string
+    {
+        return $this->repository->currentSessionId($orderId);
+    }
+
+    public function hasEventStatus(int $orderId, string $status): bool
+    {
+        return $this->repository->hasEventStatus($orderId, $status);
     }
 
     public function setSessionStatus(int $orderId, string $sessionId, string $status): void
@@ -104,9 +134,7 @@ final class PrestaShopOrderStore implements OrderStore
         }
         $paidState = (int) \Configuration::get('PS_OS_PAYMENT');
         foreach (self::group(new \Order($orderId)) as $order) {
-            if ((int) $order->current_state !== $paidState) {
-                $order->setCurrentState($paidState);
-            }
+            $this->setState($order, $paidState);
         }
         $this->setTransactionId(new \Order($orderId), $event);
         if ($note !== null) {
@@ -127,9 +155,7 @@ final class PrestaShopOrderStore implements OrderStore
         if ($changeState) {
             $errorState = (int) \Configuration::get('PS_OS_ERROR');
             foreach (self::group(new \Order($orderId)) as $order) {
-                if ((int) $order->current_state !== $errorState) {
-                    $order->setCurrentState($errorState);
-                }
+                $this->setState($order, $errorState);
             }
         }
         if ($note !== null) {
@@ -142,7 +168,7 @@ final class PrestaShopOrderStore implements OrderStore
         $cancelled = (int) \Configuration::get('PS_OS_CANCELED');
         foreach (self::group(new \Order($orderId)) as $order) {
             if ((int) $order->current_state === $this->awaitingStateId) {
-                $order->setCurrentState($cancelled);
+                $this->setState($order, $cancelled);
             }
         }
         if ($note !== null) {
@@ -155,10 +181,42 @@ final class PrestaShopOrderStore implements OrderStore
         $line = '[' . date('Y-m-d H:i:s') . '] ' . $note;
         foreach (self::group(new \Order($orderId)) as $order) {
             // Plain SQL so a stale Order object elsewhere in the request cannot overwrite the note.
-            \Db::getInstance()->execute('UPDATE `' . _DB_PREFIX_ . "orders`
+            $ok = \Db::getInstance()->execute('UPDATE `' . _DB_PREFIX_ . "orders`
                 SET `note` = IF(`note` IS NULL OR `note` = '', '" . pSQL($line) . "', CONCAT(`note`, '\n', '" . pSQL($line) . "'))
                 WHERE `id_order` = " . (int) $order->id);
+            if (!$ok) {
+                throw new DatabaseException(sprintf('The note of order %d could not be saved.', (int) $order->id));
+            }
         }
+    }
+
+    /**
+     * Order::setCurrentState() without its e-mail: the same order history and state change (stock, invoice number,
+     * hooks), with the customer e-mail (and the invoice PDF it attaches) queued until the order lock is released.
+     */
+    private function setState(\Order $order, int $stateId): void
+    {
+        if ($stateId <= 0 || (int) $order->current_state === $stateId) {
+            return;
+        }
+        $history = new \OrderHistory();
+        $history->id_order = (int) $order->id;
+        $history->id_employee = 0;
+        $history->changeIdOrderState($stateId, $order, !$order->hasInvoice());
+        $numbers = \Db::getInstance()->getRow('SELECT `invoice_number`, `invoice_date`, `delivery_number`, `delivery_date`
+            FROM `' . _DB_PREFIX_ . 'orders` WHERE `id_order` = ' . (int) $order->id, false);
+        if (is_array($numbers)) {
+            $order->invoice_date = $numbers['invoice_date'];
+            $order->invoice_number = $numbers['invoice_number'];
+            $order->delivery_date = $numbers['delivery_date'];
+            $order->delivery_number = $numbers['delivery_number'];
+        }
+        $order->update();
+        if (!$history->add()) {
+            throw new DatabaseException(sprintf('The state of order %d could not be changed.', (int) $order->id));
+        }
+        \Order::cleanHistoryCache();
+        OrderMails::queue((int) $history->id, (int) $order->id);
     }
 
     public function stateOf(int $stateId): string

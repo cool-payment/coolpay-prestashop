@@ -18,8 +18,9 @@ use CoolPay\Exception\CoolPayException;
  * customer pages, the payment page (before it replaces a session), and the cron.
  *
  * Every session of the order counts: a payment on an older session that is still open pays the order, and the order
- * is cancelled only when all its sessions have ended. The CoolPay reads happen before the order lock is taken; the
- * processor checks under the lock that each result comes from a session of the order.
+ * is cancelled only when all its sessions have ended, none of them is completed, and none could not be read. The
+ * CoolPay reads happen before the order lock is taken; the processor checks under the lock that each result comes
+ * from a session of the order, and marks a session completed only after its payment is recorded.
  */
 final class StatusChecker
 {
@@ -101,7 +102,8 @@ final class StatusChecker
                 }
                 $event->merchantRef = $merchantRef;
                 $event->sessionIds = [$session->id];
-                $this->store->setSessionStatus($orderId, $session->id, CheckoutSession::COMPLETED);
+                // The processor marks the session completed once the payment is recorded. When it throws (lock busy,
+                // database fault), the session stays open and is read again by the next check.
                 $outcome = $this->processor->process($event);
                 continue;
             }
@@ -122,7 +124,11 @@ final class StatusChecker
             return $outcome;
         }
         foreach ($sessions as $session) {
-            $ended = $session->isSettled()
+            if ($session->status === CheckoutSession::COMPLETED) {
+                // A completed session means a payment: never cancel such an order automatically.
+                return null;
+            }
+            $ended = $session->status === CheckoutSession::EXPIRED
                 || in_array($session->id, $endedNow, true)
                 || ($session->mode !== $mode && $session->hasPassed($now));
             if (!$ended) {

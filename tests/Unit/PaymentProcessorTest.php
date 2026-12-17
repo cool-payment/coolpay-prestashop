@@ -22,6 +22,7 @@ final class PaymentProcessorTest extends TestCase
     {
         $this->store = new FakeOrderStore();
         $this->store->addOrder(31, 'PS-31', 135000);
+        $this->store->addSession(31, new CheckoutSession('sess-31', 'sandbox', 135000, time() + 3600));
     }
 
     private function processor(): PaymentProcessor
@@ -69,6 +70,7 @@ final class PaymentProcessorTest extends TestCase
     {
         // After a move to another CoolPay account, references start again at TEST-0001.
         $this->store->addOrder(32, 'PS-32', 135000);
+        $this->store->addSession(32, new CheckoutSession('sess-32', 'sandbox', 135000, time() + 3600));
         $this->processor()->process(self::paid('TEST-0001'));
         $other = new PaymentEvent(PaymentEvent::TYPE_SUCCEEDED, 'TEST-0001', 'PAID', 'PS-32', 135000, true, 'MRC-2', 'QRIS', null, PaymentEvent::SOURCE_CALLBACK);
 
@@ -112,6 +114,55 @@ final class PaymentProcessorTest extends TestCase
         self::assertSame('new_session', $result['reason']);
         self::assertSame(OrderSnapshot::STATE_AWAITING, $this->store->orders[31]['state']);
         self::assertSame([], $this->store->events, 'not recorded: a later check decides again');
+    }
+
+    public function testTheEndOfAllSessionsIsIgnoredWhenTheCurrentSessionIsNotInTheList(): void
+    {
+        // The payment page stored a new current session that the list does not have (yet): never cancel.
+        $this->store->current[31] = ['id' => 'sess-new', 'token' => 'tok', 'attempt' => 2];
+
+        $result = $this->processor()->process(PaymentEvent::sessionsEnded('PS-31', ['sess-31'], 'sandbox'));
+
+        self::assertSame('ignored', $result['result']);
+        self::assertSame('new_session', $result['reason']);
+        self::assertSame(OrderSnapshot::STATE_AWAITING, $this->store->orders[31]['state']);
+    }
+
+    public function testTheEndOfAllSessionsIsIgnoredWhenOneOfThemIsCompleted(): void
+    {
+        $this->store->sessions[31][0]->status = CheckoutSession::COMPLETED;
+
+        $result = $this->processor()->process(PaymentEvent::sessionsEnded('PS-31', ['sess-31'], 'sandbox'));
+
+        self::assertSame('completed_session', $result['reason']);
+        self::assertSame(OrderSnapshot::STATE_AWAITING, $this->store->orders[31]['state']);
+    }
+
+    public function testASessionIsMarkedCompletedOnlyWithItsRecordedPayment(): void
+    {
+        $event = self::paid('TEST-0014', 135000, PaymentEvent::SOURCE_STATUS_CHECK);
+        $event->sessionIds = ['sess-31'];
+
+        $this->processor()->process($event);
+
+        self::assertSame(['markPaid:TEST-0014', 'session:sess-31:completed'], $this->store->calls, 'after the payment, not before');
+        self::assertSame('mark_paid', $this->store->events['31|TEST-0014|PAID']['action']);
+    }
+
+    public function testALivePaymentFromASessionThatIsNotOneOfTheOrdersIsNoted(): void
+    {
+        $settings = new Settings(['live' => 'cp_live_sk_' . str_repeat('l', 24)], ['live' => 'cp_live_whsec_' . str_repeat('w', 24)], 'live');
+        $processor = new PaymentProcessor($this->store, $settings, new Logger(static function (): void {
+        }, false));
+        $event = new PaymentEvent(PaymentEvent::TYPE_SUCCEEDED, 'PAY-0012', 'PAID', 'PS-31', 135000, false, null, 'QRIS', null, PaymentEvent::SOURCE_STATUS_CHECK);
+        $event->sessionIds = ['sess-of-another-order'];
+
+        $result = $processor->process($event);
+
+        self::assertSame('unknown_session', $result['reason']);
+        self::assertNull($this->store->orders[31]['paid_reference']);
+        self::assertStringContainsString('ditemukan pada sesi pembayaran yang bukan milik pesanan ini', $this->store->notes[31][0]);
+        self::assertSame('unknown_session', $this->store->events['31|PAY-0012|LIVE_IGNORED']['reason']);
     }
 
     public function testAnOrderThatCanNoLongerBeLoadedIsAPermanentConditionNotAnError(): void

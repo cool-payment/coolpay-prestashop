@@ -60,6 +60,18 @@ final class PaymentEvent
      */
     public $sessionIds = [];
 
+    /**
+     * @var string|null callback only: the payment link the payment came from (`payment_link_id`). This module only
+     *                  creates checkout sessions, so such a payment is never applied to an order.
+     */
+    public $paymentLinkId;
+
+    /**
+     * @var string|null callback only: `open` for a payment into an open payment code (`payment_type`); never applied
+     *                  either.
+     */
+    public $paymentType;
+
     public function __construct(
         string $type,
         string $reference,
@@ -91,7 +103,7 @@ final class PaymentEvent
      */
     public static function fromCallback(array $body): self
     {
-        return new self(
+        $event = new self(
             (string) $body['event'],
             (string) $body['reference'],
             strtoupper((string) $body['status']),
@@ -103,6 +115,14 @@ final class PaymentEvent
             self::stringOrNull($body['paid_at'] ?? null),
             self::SOURCE_CALLBACK
         );
+        $event->paymentLinkId = isset($body['payment_link_id']) && is_scalar($body['payment_link_id']) && (string) $body['payment_link_id'] !== ''
+            ? (string) $body['payment_link_id']
+            : null;
+        $event->paymentType = isset($body['payment_type']) && is_scalar($body['payment_type']) && (string) $body['payment_type'] !== ''
+            ? (string) $body['payment_type']
+            : null;
+
+        return $event;
     }
 
     /**
@@ -170,6 +190,25 @@ final class PaymentEvent
     public function isFailure(): bool
     {
         return in_array($this->type, [self::TYPE_FAILED, self::TYPE_EXPIRED, self::TYPE_SESSION_EXPIRED], true);
+    }
+
+    /**
+     * A payment from a payment link or into an open payment code of the same CoolPay account (callback fields
+     * `payment_link_id`, `payment_type` = `open`), not from a checkout session this module created.
+     */
+    public function isFromLinkOrOpenCode(): bool
+    {
+        return $this->paymentLinkId !== null || $this->paymentType === 'open';
+    }
+
+    /** The mode the event belongs to, or null when unknown. */
+    public function mode(): ?string
+    {
+        if ($this->sandbox === null) {
+            return null;
+        }
+
+        return $this->sandbox ? Settings::MODE_SANDBOX : Settings::MODE_LIVE;
     }
 
     /**
