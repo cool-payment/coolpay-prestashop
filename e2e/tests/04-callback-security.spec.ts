@@ -522,8 +522,10 @@ test('a payment whose paid state change fails after the claim is finished by the
       expect(done.history.filter((s) => s === first.states.paid)).toHaveLength(1);
       expect(done.note.split(paidNote).length - 1).toBe(1);
     }
-    expect(one.payments.reduce((sum, p) => sum + p.amount, 0)).toBe(amount);
-    expect(one.payments.filter((p) => p.transaction_id === reference)).toHaveLength(1);
+    // One payment row for the group, linked by PrestaShop to the invoice of each order, exactly as when the payment
+    // is applied in one go: the retry added none for the first order.
+    expect(one.payments).toHaveLength(1);
+    expect(one.payments[0].transaction_id).toBe(reference);
     expect(one.events.filter((e) => e.reference === reference)).toEqual([expect.objectContaining({ status: 'PAID', reason: 'repair_paid' })]);
 
     // A plain replay of the fully applied payment is a duplicate and changes nothing.
