@@ -22,9 +22,10 @@ use CoolPay\PrestaShop\StatusChecker;
  * - ?id_order=..&key=.. : one order, for the confirmation and payment pages. While the order awaits
  *   payment it also reads its checkout sessions from CoolPay (at most every 10 seconds per order,
  *   without retries: a customer is waiting).
- * - ?cron=<token> : re-checks every order of the last 48 hours that still awaits payment, shop by
- *   shop with each shop's own keys: applies payments whose callback did not arrive, and cancels
- *   orders whose sessions have all ended. Required: it is the only way unpaid orders get cancelled.
+ * - ?cron=<token> : re-checks the orders that still await payment, until 48 hours after their newest
+ *   session ended (orders with a claimed payment: always), shop by shop with each shop's own keys:
+ *   applies payments whose callback did not arrive, and cancels orders whose sessions have all
+ *   ended. Required: it is the only way unpaid orders get cancelled.
  */
 class CoolpayStatusModuleFrontController extends ModuleFrontController
 {
@@ -35,6 +36,7 @@ class CoolpayStatusModuleFrontController extends ModuleFrontController
 
     public $content_only = true;
 
+    /** The cron follows an awaiting order until 48 hours after its newest session ended (claimed payments: always). */
     private const CRON_WINDOW_SECONDS = 172800;
     private const CRON_BATCH = 50;
 
@@ -93,7 +95,7 @@ class CoolpayStatusModuleFrontController extends ModuleFrontController
         Configuration::updateGlobalValue(Coolpay::CONFIG_CRON_LAST_RUN, time());
 
         $repository = $this->module->repository();
-        $since = date('Y-m-d H:i:s', time() - self::CRON_WINDOW_SECONDS);
+        $sessionsEndAfter = time() - self::CRON_WINDOW_SECONDS;
         $summary = ['checked' => 0, 'changed' => 0, 'open' => 0, 'errors' => 0];
         $configured = 0;
         $shopIds = Shop::isFeatureActive() ? array_map('intval', Shop::getShops(true, null, true)) : [(int) $this->context->shop->id];
@@ -106,7 +108,7 @@ class CoolpayStatusModuleFrontController extends ModuleFrontController
             ++$configured;
             $checker = $this->module->statusChecker($settings);
             $mode = $settings->mode();
-            foreach ($repository->awaitingForStatusCheck($this->module->awaitingStateId(), $since, self::CRON_BATCH, $mode, $shopId) as $row) {
+            foreach ($repository->awaitingForStatusCheck($this->module->awaitingStateId(), $sessionsEndAfter, self::CRON_BATCH, $mode, $shopId) as $row) {
                 $orderId = (int) $row['id_order'];
                 if (!$repository->claimStatusCheck($orderId, time(), StatusChecker::MIN_INTERVAL_SECONDS)) {
                     continue;

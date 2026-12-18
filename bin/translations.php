@@ -124,7 +124,7 @@ $id = [
     'Callback URL' => 'URL callback',
     'Enter this URL in the CoolPay Dashboard, Integration menu, Callback URL. CoolPay sends payment results there.' => 'Isi URL ini di Dashboard CoolPay, menu Integrasi, URL callback. CoolPay mengirim hasil pembayaran ke sana.',
     'Status check URL (cron)' => 'URL cek status (cron)',
-    'Required. Call this URL every 5 minutes from a cron job of your server. It checks orders from the last 48 hours that still await payment: it applies payments whose callback did not arrive, and cancels orders whose payment time has ended.' => 'Wajib. Panggil URL ini tiap 5 menit dari cron di server Anda. URL ini memeriksa pesanan 48 jam terakhir yang masih menunggu pembayaran: mencatat pembayaran yang callback-nya tidak sampai, dan membatalkan pesanan yang waktu pembayarannya sudah habis.',
+    'Required. Call this URL every 5 minutes from a cron job of your server. It checks orders that still await payment until 48 hours after their last payment session ended: it applies payments whose callback did not arrive, and cancels orders whose payment time has ended.' => 'Wajib. Panggil URL ini tiap 5 menit dari cron di server Anda. URL ini memeriksa pesanan yang masih menunggu pembayaran sampai 48 jam setelah sesi pembayaran terakhirnya berakhir: mencatat pembayaran yang callback-nya tidak sampai, dan membatalkan pesanan yang waktu pembayarannya sudah habis.',
     'Save' => 'Simpan',
     'Test connection' => 'Tes koneksi',
 ];
