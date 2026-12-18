@@ -25,7 +25,8 @@ use CoolPay\PrestaShop\StatusChecker;
  * - ?cron=<token> : re-checks the orders that still await payment, until 48 hours after their newest
  *   session ended (orders with a claimed payment: always), shop by shop with each shop's own keys:
  *   applies payments whose callback did not arrive, and cancels orders whose sessions have all
- *   ended. Required: it is the only way unpaid orders get cancelled.
+ *   ended. Then it cancels, without reading CoolPay, orders older than 48 hours whose payment never
+ *   started (no checkout session at all). Required: it is the only way unpaid orders get cancelled.
  */
 class CoolpayStatusModuleFrontController extends ModuleFrontController
 {
@@ -36,9 +37,17 @@ class CoolpayStatusModuleFrontController extends ModuleFrontController
 
     public $content_only = true;
 
-    /** The cron follows an awaiting order until 48 hours after its newest session ended (claimed payments: always). */
+    /**
+     * The cron follows an awaiting order until 48 hours after its newest session ended (claimed payments: always), and
+     * cancels an order whose payment never started once its CoolPay row is 48 hours old.
+     */
     private const CRON_WINDOW_SECONDS = 172800;
     private const CRON_BATCH = 50;
+    /**
+     * Orders whose payment never started, per shop and run: a step of its own after the status checks, so they never
+     * take the place of an order that needs a CoolPay read. Each one is a state change (stock, e-mail), not a read.
+     */
+    private const CRON_NEVER_STARTED_BATCH = 20;
 
     protected function displayMaintenancePage()
     {
@@ -96,6 +105,7 @@ class CoolpayStatusModuleFrontController extends ModuleFrontController
 
         $repository = $this->module->repository();
         $sessionsEndAfter = time() - self::CRON_WINDOW_SECONDS;
+        $placedBefore = $sessionsEndAfter;
         $summary = ['checked' => 0, 'changed' => 0, 'open' => 0, 'errors' => 0];
         $configured = 0;
         $shopIds = Shop::isFeatureActive() ? array_map('intval', Shop::getShops(true, null, true)) : [(int) $this->context->shop->id];
@@ -124,6 +134,20 @@ class CoolpayStatusModuleFrontController extends ModuleFrontController
                 } catch (\Throwable $e) {
                     ++$summary['errors'];
                     $this->module->logger()->warning('Cron status check for order ' . $orderId . ' failed: ' . $e->getMessage(), $orderId);
+                }
+            }
+            foreach ($repository->neverStartedForCancel($this->module->awaitingStateId(), $placedBefore, self::CRON_NEVER_STARTED_BATCH, $shopId) as $row) {
+                $orderId = (int) $row['id_order'];
+                if (!$repository->claimStatusCheck($orderId, time(), StatusChecker::MIN_INTERVAL_SECONDS)) {
+                    continue;
+                }
+                ++$summary['checked'];
+                try {
+                    $result = $checker->cancelNeverStarted((string) $row['merchant_ref'], $mode);
+                    ++$summary[$result['result'] === 'applied' ? 'changed' : 'open'];
+                } catch (\Throwable $e) {
+                    ++$summary['errors'];
+                    $this->module->logger()->warning('Cron cancel of order ' . $orderId . ' (payment never started) failed: ' . $e->getMessage(), $orderId);
                 }
             }
         }

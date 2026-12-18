@@ -116,6 +116,23 @@ final class DecisionEngineTest extends TestCase
         self::assertSame(['s-1', 's-2'], $event->sessionIds);
     }
 
+    public function testAnAwaitingOrderWhosePaymentNeverStartedIsCancelled(): void
+    {
+        $event = PaymentEvent::neverStarted('PS-7', 'sandbox');
+        $decision = DecisionEngine::decide(self::order(), $event, 'sandbox');
+
+        self::assertSame(Decision::CANCEL, $decision->action);
+        self::assertSame('never_started', $decision->reason);
+        self::assertSame('CoolPay: pembayaran pesanan ini tidak pernah dimulai (tidak ada sesi pembayaran yang dibuat) dan batas waktunya sudah lewat. Pesanan dibatalkan.', $decision->note);
+        self::assertSame('never_started', $event->reference);
+        self::assertSame([], $event->sessionIds);
+        self::assertSame(PaymentEvent::SOURCE_STATUS_CHECK, $event->source);
+
+        // A claimed payment, or an order no longer awaiting payment, is never cancelled by it.
+        self::assertSame('failure_after_payment', DecisionEngine::decide(self::order(OrderSnapshot::STATE_AWAITING, 'TEST-0001'), $event, 'sandbox')->reason);
+        self::assertSame('not_awaiting', DecisionEngine::decide(self::order(OrderSnapshot::STATE_CANCELLED), $event, 'sandbox')->reason);
+    }
+
     public function testFailureNeverTouchesAnOrderThatIsNotAwaitingPayment(): void
     {
         foreach ([OrderSnapshot::STATE_CANCELLED, OrderSnapshot::STATE_HOLD, OrderSnapshot::STATE_OTHER, OrderSnapshot::STATE_PAID] as $state) {

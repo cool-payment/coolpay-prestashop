@@ -123,11 +123,12 @@ final class PaymentProcessor
             $decision = DecisionEngine::decide($snapshot, $event, $this->settings->mode());
             if ($decision->action === Decision::CANCEL && $this->store->hasEventStatus($orderId, self::STATUS_LIVE_IGNORED)) {
                 // A live payment was noted on this order and not applied: cancelling would contradict that note.
-                $decision = new Decision(
-                    Decision::NOTE,
-                    'live_payment_noted',
-                    'CoolPay: semua sesi pembayaran pesanan ini berakhir, tetapi pesanan tidak dibatalkan otomatis karena ada pembayaran live yang tercatat di catatan pesanan ini. Periksa pembayaran itu, lalu ubah status pesanan secara manual.'
-                );
+                $decision = new Decision(Decision::NOTE, 'live_payment_noted', sprintf(
+                    'CoolPay: %s, tetapi pesanan tidak dibatalkan otomatis karena ada pembayaran live yang tercatat di catatan pesanan ini. Periksa pembayaran itu, lalu ubah status pesanan secara manual.',
+                    $event->type === PaymentEvent::TYPE_NEVER_STARTED
+                        ? 'pembayaran pesanan ini tidak pernah dimulai dan batas waktunya sudah lewat'
+                        : 'semua sesi pembayaran pesanan ini berakhir'
+                ));
             }
             if ($decision->action === Decision::REJECT) {
                 // Not for the active mode: logged only, the order is not touched, and nothing is recorded so the
@@ -252,10 +253,15 @@ final class PaymentProcessor
      * A status-check event must come from sessions of the order, and "every session ended" must still cover all of
      * them (the customer may have opened a new session since the check started): the stored list read now, under the
      * lock, must hold no other session, its current session must be one of them, and none may be completed (a
-     * completed session means a payment).
+     * completed session means a payment). An order cancelled because its payment never started must still have no
+     * session at all, in any mode: the payment page may have stored one since the order was selected, and then it
+     * wins (the order is left to the status check of its sessions).
      */
     private function sessionProblem(int $orderId, PaymentEvent $event): ?string
     {
+        if ($event->type === PaymentEvent::TYPE_NEVER_STARTED) {
+            return $this->store->sessions($orderId) !== [] || $this->store->currentSessionId($orderId) !== null ? 'session_started' : null;
+        }
         if ($event->source !== PaymentEvent::SOURCE_STATUS_CHECK || $event->sessionIds === []) {
             return null;
         }

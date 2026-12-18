@@ -25,6 +25,8 @@ use CoolPay\Exception\CoolPayException;
  * Real money is never cancelled on an assumption: a live session that the shop cannot read (it runs in test mode)
  * never counts as ended by its clock, and a session read as expired counts only once its own end time (plus the
  * clock grace) has passed, because CoolPay turns an expired session into completed when a payment lands late.
+ *
+ * For the cron it also cancels an order whose payment never started (no session at all), without reading CoolPay.
  */
 final class StatusChecker
 {
@@ -154,6 +156,22 @@ final class StatusChecker
         }
 
         return $this->processor->process(PaymentEvent::sessionsEnded($merchantRef, CheckoutSession::ids($sessions), $mode));
+    }
+
+    /**
+     * Cancels an order whose payment never started: it awaits payment and never had a checkout session in any mode
+     * (the customer left before the payment page made one, or making it failed, for example while CoolPay could not
+     * be reached). Nothing is read from CoolPay, because there is nothing to read: a token is only handed out after
+     * its session is stored, and a callback is never applied to an order without a session of its mode. The caller
+     * picks such orders once they are old enough; under the order lock the processor checks again that the order
+     * still awaits payment, still has no session in any mode, and has no claimed payment, so a session stored by the
+     * payment page in the meantime wins.
+     *
+     * @return array{result: string, action: string|null, reason: string, order_id: int|null}
+     */
+    public function cancelNeverStarted(string $merchantRef, string $mode): array
+    {
+        return $this->processor->process(PaymentEvent::neverStarted($merchantRef, $mode));
     }
 
     public static function isDue(?int $lastCheckedAt, int $now): bool

@@ -20,6 +20,8 @@ final class PaymentEvent
     public const TYPE_EXPIRED = 'payment.expired';
     /** Synthetic: every checkout session of the order ended without a payment (status check only). */
     public const TYPE_SESSION_EXPIRED = 'session.expired';
+    /** Synthetic: the order never had a checkout session in any mode, so no payment was ever started (cron only). */
+    public const TYPE_NEVER_STARTED = 'payment.never_started';
 
     public const SOURCE_CALLBACK = 'callback';
     public const SOURCE_STATUS_CHECK = 'status_check';
@@ -182,6 +184,27 @@ final class PaymentEvent
         return $event;
     }
 
+    /**
+     * The order never had a checkout session (the customer left before the payment page made one, or making it
+     * failed): no token was ever handed out, so no payment can exist. Nothing is read from CoolPay for it.
+     */
+    public static function neverStarted(string $merchantRef, string $mode): self
+    {
+        return new self(
+            self::TYPE_NEVER_STARTED,
+            // One record per order: the order has no session to name.
+            'never_started',
+            'EXPIRED',
+            $merchantRef,
+            null,
+            $mode === Settings::MODE_SANDBOX,
+            null,
+            null,
+            null,
+            self::SOURCE_STATUS_CHECK
+        );
+    }
+
     public function isSuccess(): bool
     {
         return $this->type === self::TYPE_SUCCEEDED && $this->status === 'PAID';
@@ -189,7 +212,7 @@ final class PaymentEvent
 
     public function isFailure(): bool
     {
-        return in_array($this->type, [self::TYPE_FAILED, self::TYPE_EXPIRED, self::TYPE_SESSION_EXPIRED], true);
+        return in_array($this->type, [self::TYPE_FAILED, self::TYPE_EXPIRED, self::TYPE_SESSION_EXPIRED, self::TYPE_NEVER_STARTED], true);
     }
 
     /**

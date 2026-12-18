@@ -354,6 +354,28 @@ final class Repository
             LIMIT ' . (int) $limit);
     }
 
+    /**
+     * Orders of the shop whose payment never started, least recently checked first: the order awaits payment, its
+     * CoolPay row was made before $placedBefore (a unix time), and it never had a checkout session in any mode
+     * (nothing on the row, no row in the session table) nor a claimed payment. Nothing is read from CoolPay for them.
+     * Every session and claim of a split cart is kept on the row of its first order, so this is the whole group.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function neverStartedForCancel(int $awaitingStateId, int $placedBefore, int $limit, int $shopId): array
+    {
+        return $this->rows('SELECT c.* FROM `' . _DB_PREFIX_ . self::ORDER_TABLE . '` c
+            INNER JOIN `' . _DB_PREFIX_ . 'orders` o ON o.`id_order` = c.`id_order`
+            WHERE o.`current_state` = ' . (int) $awaitingStateId . '
+              AND c.`id_shop` = ' . (int) $shopId . "
+              AND c.`date_add` < '" . pSQL(date('Y-m-d H:i:s', $placedBefore)) . "'
+              AND c.`session_id` IS NULL AND c.`session_expires_at` IS NULL AND c.`session_mode` IS NULL
+              AND c.`paid_reference` IS NULL
+              AND (SELECT COUNT(*) FROM `" . _DB_PREFIX_ . self::SESSION_TABLE . '` s WHERE s.`id_order` = c.`id_order`) = 0
+            ORDER BY c.`last_checked_at` IS NULL DESC, c.`last_checked_at` ASC
+            LIMIT ' . (int) $limit);
+    }
+
     public function lock(int $orderId, int $timeout = self::LOCK_TIMEOUT_SECONDS): bool
     {
         return (string) $this->value("SELECT GET_LOCK('" . pSQL(self::lockName($orderId)) . "', " . (int) $timeout . ')') === '1';

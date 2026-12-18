@@ -22,7 +22,8 @@ namespace CoolPay\PrestaShop;
  * - the order must be in rupiah and the amount must equal its total, otherwise the order is held for review;
  * - `payment.failed` and `payment.expired` are about one BILL: the customer can still pick another method in the
  *   same session, so they only add a staff note;
- * - an order that still awaits payment is cancelled only when every one of its sessions has ended (status check).
+ * - an order that still awaits payment is cancelled only when every one of its sessions has ended (status check), or
+ *   when it never had a session at all (cron): without a session no token was handed out, so no payment can exist.
  */
 final class DecisionEngine
 {
@@ -131,6 +132,13 @@ final class DecisionEngine
                 Decision::CANCEL,
                 'sessions_ended',
                 'CoolPay: semua sesi pembayaran pesanan ini berakhir tanpa pembayaran. Pesanan dibatalkan.'
+            );
+        }
+        if ($event->type === PaymentEvent::TYPE_NEVER_STARTED) {
+            return new Decision(
+                Decision::CANCEL,
+                'never_started',
+                'CoolPay: pembayaran pesanan ini tidak pernah dimulai (tidak ada sesi pembayaran yang dibuat) dan batas waktunya sudah lewat. Pesanan dibatalkan.'
             );
         }
 
