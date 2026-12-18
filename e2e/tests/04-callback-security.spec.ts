@@ -150,7 +150,7 @@ test('forged, other-mode, replayed, late, double, unknown, deleted, other-mercha
   // of the other mode can never fill the batch.
   const batches = psJson<{ live: number[]; sandbox: number[]; liveWithoutLiveSession: number }>(`
     $r = Module::getInstanceByName('coolpay')->repository();
-    $args = [(int) Configuration::get('COOLPAY_OS_AWAITING'), date('Y-m-d H:i:s', time() - 172800), 500];
+    $args = [(int) Configuration::get('COOLPAY_OS_AWAITING'), time() - 172800, 500];
     $ids = function (string $mode) use ($r, $args) {
       return array_map('intval', array_column($r->awaitingForStatusCheck($args[0], $args[1], $args[2], $mode, (int) Context::getContext()->shop->id), 'id_order'));
     };
