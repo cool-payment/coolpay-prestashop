@@ -1,5 +1,5 @@
 import { expect, type APIRequestContext, type FrameLocator, type Page } from '@playwright/test';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { admin, adminDir, customer, PHP, SHOP_DIR, shot, SITE_URL } from './env';
@@ -111,6 +111,114 @@ export function cronSelects(id: number): boolean {
     $rows = $m->repository()->awaitingForStatusCheck($m->awaitingStateId(), time() - 172800, 1000, $m->settingsForShop($shopId)->mode(), $shopId);
     echo json_encode(['ids' => array_map('intval', array_column($rows, 'id_order'))]);
   `).ids.includes(Number(id));
+}
+
+/** Whether the cron's step for orders whose payment never started selects the order now (48 hours, the module's own query). */
+export function neverStartedSelects(id: number): boolean {
+  return psJson<{ ids: number[] }>(`
+    $m = Module::getInstanceByName('coolpay');
+    $shopId = (int) Context::getContext()->shop->id;
+    $rows = $m->repository()->neverStartedForCancel($m->awaitingStateId(), time() - 172800, 1000, $shopId);
+    echo json_encode(['ids' => array_map('intval', array_column($rows, 'id_order'))]);
+  `).ids.includes(Number(id));
+}
+
+/** Adds a session to the order's session list only (the module's repository), as a session of another mode would be. */
+export function addSessionRow(id: number, mode: 'sandbox' | 'live', expiresIn = 3600): string {
+  return psJson<{ id: string }>(`
+    $sessionId = 'cs_e2e_' . bin2hex(random_bytes(6));
+    $row = Module::getInstanceByName('coolpay')->repository()->findByOrderId(${Number(id)});
+    Module::getInstanceByName('coolpay')->repository()->addSession(${Number(id)}, new CoolPay\\PrestaShop\\CheckoutSession($sessionId, ${JSON.stringify(mode)}, (int) $row['amount'], time() + ${Number(expiresIn)}, 1));
+    echo json_encode(['id' => $sessionId]);
+  `).id;
+}
+
+/** Sets (or clears, with null) the payment reference claimed for the order. */
+export function setPaidReference(id: number, reference: string | null): void {
+  psJson(`Db::getInstance()->update('coolpay_order', ['paid_reference' => ${reference === null ? 'null' : `pSQL(${JSON.stringify(reference)})`}], 'id_order = ${Number(id)}', 0, true); echo json_encode(['ok' => true]);`);
+}
+
+/** The module's log lines for the order (PrestaShop's log), oldest first. */
+export function orderLog(id: number): string[] {
+  return psJson<{ lines: string[] }>(`
+    $rows = Db::getInstance()->executeS("SELECT message FROM " . _DB_PREFIX_ . "log WHERE object_type = 'Order' AND object_id = ${Number(id)} ORDER BY id_log");
+    echo json_encode(['lines' => array_column($rows ?: [], 'message')]);
+  `).lines;
+}
+
+export function removeSessionRows(id: number): void {
+  psJson(`Db::getInstance()->delete('coolpay_session', 'id_order = ${Number(id)}'); echo json_encode(['ok' => true]);`);
+}
+
+/**
+ * Makes CoolPay refuse every request of the shop, as when the shop cannot reach it: the sandbox secret key is
+ * swapped for a random one. The real key is kept inside the shop (never in the test output) and put back by
+ * restoreApiKey().
+ */
+export function refuseApiKey(): void {
+  psJson(`
+    if ((string) Configuration::getGlobalValue('COOLPAY_E2E_SECRET_KEY_BACKUP') === '') {
+      Configuration::updateGlobalValue('COOLPAY_E2E_SECRET_KEY_BACKUP', (string) Configuration::get('COOLPAY_TEST_SECRET_KEY'));
+    }
+    Configuration::updateValue('COOLPAY_TEST_SECRET_KEY', 'cp_test_sk_' . bin2hex(random_bytes(16)));
+    echo json_encode(['ok' => true]);
+  `);
+}
+
+export function restoreApiKey(): void {
+  psJson(`
+    $backup = (string) Configuration::getGlobalValue('COOLPAY_E2E_SECRET_KEY_BACKUP');
+    if ($backup !== '') {
+      Configuration::updateValue('COOLPAY_TEST_SECRET_KEY', $backup);
+      Configuration::deleteByName('COOLPAY_E2E_SECRET_KEY_BACKUP');
+    }
+    echo json_encode(['ok' => $backup !== '']);
+  `);
+}
+
+/**
+ * Plays the payment page in a race with the cron: takes the order lock, waits until the cron has picked the order
+ * (its claim sets last_checked_at, right before it waits for the lock), stores a new session under the lock as the
+ * payment page does, then lets the lock go. Returns what the cron answered and the id of the stored session.
+ */
+export async function storeSessionWhileCronWaits<T>(id: number, cron: () => Promise<T>): Promise<{ cron: T; sessionId: string }> {
+  const child = spawn(PHP, [RUNNER, SHOP_DIR], { stdio: ['pipe', 'pipe', 'pipe'] });
+  let out = '';
+  let err = '';
+  child.stdout.on('data', (chunk) => (out += chunk));
+  child.stderr.on('data', (chunk) => (err += chunk));
+  const exited = new Promise<number | null>((resolve) => child.on('close', resolve));
+  child.stdin.end(`
+    $id = ${Number(id)};
+    $repository = Module::getInstanceByName('coolpay')->repository();
+    if (!$repository->lock($id, 10)) {
+      throw new RuntimeException('The order lock could not be taken.');
+    }
+    echo json_encode(['locked' => true]), "\n";
+    fflush(STDOUT);
+    $claimed = false;
+    $until = microtime(true) + 60;
+    while (!$claimed && microtime(true) < $until) {
+      $claimed = Db::getInstance()->getValue('SELECT last_checked_at FROM ' . _DB_PREFIX_ . 'coolpay_order WHERE id_order = ' . $id, false) !== null;
+      if (!$claimed) {
+        usleep(50000);
+      }
+    }
+    $sessionId = 'cs_e2e_race_' . bin2hex(random_bytes(6));
+    if ($claimed) {
+      $row = $repository->findByOrderId($id);
+      $repository->storeSession($id, new CoolPay\\PrestaShop\\CheckoutSession($sessionId, 'sandbox', (int) $row['amount'], time() + 3600, 1), 'e2e_' . bin2hex(random_bytes(8)));
+    }
+    $repository->unlock($id);
+    echo json_encode(['claimed' => $claimed, 'session' => $sessionId]), "\n";
+  `);
+  await expect.poll(() => out.includes('"locked"') || err !== '', { timeout: 30_000, intervals: [100] }).toBe(true);
+  expect(err).toBe('');
+  const answer = await cron();
+  expect(await exited).toBe(0);
+  const last = JSON.parse(out.trim().split('\n').pop()!) as { claimed: boolean; session: string };
+  expect(last.claimed, 'the cron picked the order while the lock was held').toBe(true);
+  return { cron: answer, sessionId: last.session };
 }
 
 const FAULT_MODULE = 'coolpaye2efault';
@@ -251,6 +359,33 @@ export async function chooseCoolPayAndOrder(page: Page, screenshot?: string): Pr
   const id = Number(new URL(page.url()).searchParams.get('id_order'));
   expect(id).toBeGreaterThan(0);
   return id;
+}
+
+/**
+ * Places the order like chooseCoolPayAndOrder(), but the customer leaves before the payment page loads: the shop's
+ * redirect to the payment page is taken, never followed, so the order gets no checkout session. Returns the order ID
+ * and the payment page URL the customer did not open.
+ */
+export async function chooseCoolPayAndLeave(page: Page): Promise<{ id: number; payUrl: string }> {
+  let location = '';
+  const validation = (url: URL) => url.searchParams.get('module') === 'coolpay' && url.searchParams.get('controller') === 'validation';
+  await page.route(validation, async (route) => {
+    const response = await route.fetch({ maxRedirects: 0 });
+    location = response.headers()['location'] ?? '';
+    await route.fulfill({ status: 200, contentType: 'text/html', body: '<p id="coolpay-e2e-left">left</p>' });
+  });
+  const option = page.locator('.payment-option').filter({ hasText: 'Bayar dengan CoolPay' });
+  await option.locator('input[name=payment-option]').check({ force: true });
+  const terms = page.locator('input[name="conditions_to_approve[terms-and-conditions]"]');
+  if (await terms.count()) await terms.check({ force: true });
+  await page.locator('#payment-confirmation button[type=submit]').click();
+  await expect(page.locator('#coolpay-e2e-left')).toBeAttached();
+  await page.unroute(validation);
+  const target = new URL(location, SITE_URL);
+  expect(target.searchParams.get('controller')).toBe('pay');
+  const id = Number(target.searchParams.get('id_order'));
+  expect(id).toBeGreaterThan(0);
+  return { id, payUrl: target.pathname + target.search };
 }
 
 // ---------------------------------------------------------------- CoolPay popup
