@@ -1018,7 +1018,7 @@ class Coolpay extends PaymentModule
                 'label' => $this->l('Status check URL (cron)'),
                 'name' => 'COOLPAY_CRON_URL_VIEW',
                 'readonly' => true,
-                'desc' => $this->l('Required. Call this URL every 5 minutes from a cron job of your server. It checks orders that still await payment until 48 hours after their last payment session ended: it applies payments whose callback did not arrive, and cancels orders whose payment time has ended.'),
+                'desc' => $this->l('Required. Call this URL every 5 minutes from a cron job of your server. It checks orders that still await payment until 48 hours after their last payment session ended: it applies payments whose callback did not arrive, and cancels orders whose payment time has ended. Orders whose payment never started are cancelled once they are 48 hours old.'),
             ],
         ];
 

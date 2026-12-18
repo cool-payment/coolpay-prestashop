@@ -21,7 +21,7 @@ Semua perubahan penting modul ini dicatat di sini. Format mengikuti [Keep a Chan
 - Kode merchant tercatat dari callback sah dan hanya dibaca; kode yang berbeda menjadi peringatan, pembayaran tetap diproses.
 - Semua sesi checkout pesanan disimpan dan diperiksa. Sesi dipakai lagi selama sisa waktunya paling sedikit 20 menit; sesi baru memakai `Idempotency-Key` dengan nomor percobaan berikutnya, juga setelah kunci ditolak atau jawaban lama diulang (paling banyak 5 kunci per permintaan).
 - Alamat API dan popup yang diubah developer harus https (http hanya untuk localhost).
-- URL cek status untuk cron (wajib), per toko di multitoko, dengan waktu terakhir berjalan dan peringatan di pengaturan. Cron mengikuti pesanan sampai 48 jam setelah sesi pembayaran terakhirnya berakhir (bukan sejak pesanan dibuat), dan pesanan yang referensi pembayarannya sudah tercatat tetap diperiksa berapa pun umurnya.
+- URL cek status untuk cron (wajib), per toko di multitoko, dengan waktu terakhir berjalan dan peringatan di pengaturan. Cron mengikuti pesanan sampai 48 jam setelah sesi pembayaran terakhirnya berakhir (bukan sejak pesanan dibuat), dan pesanan yang referensi pembayarannya sudah tercatat tetap diperiksa berapa pun umurnya. Pesanan yang pembayarannya tidak pernah dimulai (tanpa sesi sama sekali, misalnya karena CoolPay tidak bisa dihubungi saat checkout) dibatalkan cron setelah berumur 48 jam, tanpa membaca CoolPay.
 - Pengaturan "Aktif di checkout" untuk menyembunyikan CoolPay tanpa menonaktifkan modul.
 - Awalan nomor pesanan wajib diakhiri karakter bukan angka.
 - Halaman pengaturan dengan Tes koneksi, daftar metode dari akun, log debug dengan rahasia disamarkan, dan URL callback.
