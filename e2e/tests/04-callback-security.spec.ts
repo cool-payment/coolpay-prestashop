@@ -1,10 +1,7 @@
 import { expect, test, type APIRequestContext } from '@playwright/test';
 import { createHmac } from 'node:crypto';
 import { dashboardContext, resendCallback } from '../lib/coolpay';
-import { execFileSync } from 'node:child_process';
-import fs from 'node:fs';
-import path from 'node:path';
-import { merchant, PHP, SHOP_DIR } from '../lib/env';
+import { merchant } from '../lib/env';
 import {
   addToCart,
   ageSessions,
@@ -14,8 +11,10 @@ import {
   chooseCoolPayAndOrder,
   cronToken,
   customerLogin,
+  installFaultModule,
   order,
   psJson,
+  removeFaultModule,
   resetCustomerCart,
   runCron,
   waitForMethods,
@@ -54,24 +53,6 @@ function sql(statement: string): void {
     }
     echo json_encode(['ok' => true]);
   `);
-}
-
-const FAULT_MODULE = 'coolpaye2efault';
-
-/** Installs a module whose hook fails once in the paid state change of the given order (e2e fixture, never shipped). */
-function installFaultModule(orderId: number): void {
-  fs.cpSync(path.join(__dirname, '..', 'fixtures', FAULT_MODULE), path.join(SHOP_DIR, 'modules', FAULT_MODULE), { recursive: true });
-  execFileSync(PHP, ['-d', 'memory_limit=1G', path.join(SHOP_DIR, 'bin/console'), 'prestashop:module', 'install', FAULT_MODULE], { stdio: 'pipe', timeout: 120_000 });
-  psJson(`Configuration::updateGlobalValue('COOLPAY_E2E_FAIL_ORDER', ${Number(orderId)}); echo json_encode(['ok' => true]);`);
-}
-
-function removeFaultModule(): void {
-  try {
-    execFileSync(PHP, ['-d', 'memory_limit=1G', path.join(SHOP_DIR, 'bin/console'), 'prestashop:module', 'uninstall', FAULT_MODULE], { stdio: 'pipe', timeout: 120_000 });
-  } finally {
-    fs.rmSync(path.join(SHOP_DIR, 'modules', FAULT_MODULE), { recursive: true, force: true });
-    psJson(`Configuration::deleteByName('COOLPAY_E2E_FAIL_ORDER'); echo json_encode(['ok' => true]);`);
-  }
 }
 
 function eventCount(): number {

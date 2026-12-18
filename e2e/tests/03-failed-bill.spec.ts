@@ -4,13 +4,16 @@ import { shot } from '../lib/env';
 import {
   addToCart,
   ageSessions,
+  allowStatusCheck,
   boLogin,
   boOpenOrder,
   checkoutToPayment,
   chooseBcaVa,
   chooseCoolPayAndOrder,
+  cronSelects,
   customerLogin,
   order,
+  placedAgo,
   popupFrame,
   resetCustomerCart,
   runCron,
@@ -18,7 +21,7 @@ import {
   waitForOrderState,
 } from '../lib/ps';
 
-test('a failed bill only adds a note; the cron cancels the order once every session has ended', async ({ page, browser, request }) => {
+test('a failed bill only adds a note; the cron follows the order by its sessions and cancels it once every session has ended', async ({ page, browser, request }) => {
   resetCustomerCart();
   await customerLogin(page);
   await addToCart(page, 1);
@@ -53,12 +56,35 @@ test('a failed bill only adds a note; the cron cancels the order once every sess
   const payUrl = page.url();
   await page.goto('about:blank');
 
-  // While the session is open, the cron leaves the order alone.
+  // The cron follows an order by its sessions, not by the day it was placed: this order was placed 49 hours ago (the
+  // customer came back after a day and got a new session) and its session is still open, so the cron selects it,
+  // reads it, and leaves it alone.
+  placedAgo(id, 49 * 3600);
+  allowStatusCheck(id);
+  expect(cronSelects(id)).toBe(true);
   await runCron(request);
-  expect(order(id).state).toBe(afterBill.states.awaiting);
+  const read = order(id);
+  expect(read.state).toBe(afterBill.states.awaiting);
+  expect(read.coolpay!.last_checked_at).not.toBeNull();
 
-  // The payment time runs out (the stored expires_at moves into the past): the cron confirms with CoolPay that the
-  // session has no payment and cancels the order.
+  // The session ended a minute ago: within the clock grace (2 minutes) the order is read again, not cancelled.
+  ageSessions(id, undefined, 60);
+  await runCron(request);
+  const inGrace = order(id);
+  expect(inGrace.state).toBe(afterBill.states.awaiting);
+  expect(inGrace.coolpay!.last_checked_at).not.toBeNull();
+
+  // An order whose last session ended more than 48 hours ago is no longer selected (the cron settled such orders
+  // long before): not read, not changed.
+  ageSessions(id, undefined, 49 * 3600);
+  expect(cronSelects(id)).toBe(false);
+  await runCron(request);
+  const outside = order(id);
+  expect(outside.state).toBe(afterBill.states.awaiting);
+  expect(outside.coolpay!.last_checked_at).toBeNull();
+
+  // The payment time ran out two hours ago, after the grace and inside the window: the cron confirms with CoolPay
+  // that the session has no payment and cancels the order.
   ageSessions(id);
   await runCron(request);
   const info = await waitForOrderState(id, 'cancelled', 30_000);

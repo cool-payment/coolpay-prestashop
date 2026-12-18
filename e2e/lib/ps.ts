@@ -1,5 +1,6 @@
 import { expect, type APIRequestContext, type FrameLocator, type Page } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import { admin, adminDir, customer, PHP, SHOP_DIR, shot, SITE_URL } from './env';
 
@@ -90,6 +91,44 @@ export function ageSessions(id: number, sessionIds?: string[], secondsAgo = 7200
 /** Lets the next status check of the order run now (one check per order every 10 seconds). */
 export function allowStatusCheck(id: number): void {
   psJson(`Db::getInstance()->update('coolpay_order', ['last_checked_at' => null], 'id_order = ${Number(id)}', 0, true); echo json_encode(['ok' => true]);`);
+}
+
+/** Moves the day the order was placed (the order and its CoolPay row) into the past. */
+export function placedAgo(id: number, secondsAgo: number): void {
+  psJson(`
+    $when = date('Y-m-d H:i:s', time() - ${Number(secondsAgo)});
+    Db::getInstance()->update('orders', ['date_add' => $when], 'id_order = ${Number(id)}');
+    Db::getInstance()->update('coolpay_order', ['date_add' => $when], 'id_order = ${Number(id)}');
+    echo json_encode(['ok' => true]);
+  `);
+}
+
+/** Whether the cron's query selects the order now (the module's own repository, the cron's 48-hour window). */
+export function cronSelects(id: number): boolean {
+  return psJson<{ ids: number[] }>(`
+    $m = Module::getInstanceByName('coolpay');
+    $shopId = (int) Context::getContext()->shop->id;
+    $rows = $m->repository()->awaitingForStatusCheck($m->awaitingStateId(), time() - 172800, 1000, $m->settingsForShop($shopId)->mode(), $shopId);
+    echo json_encode(['ids' => array_map('intval', array_column($rows, 'id_order'))]);
+  `).ids.includes(Number(id));
+}
+
+const FAULT_MODULE = 'coolpaye2efault';
+
+/** Installs a module whose hook fails once in the paid state change of the given order (e2e fixture, never shipped). */
+export function installFaultModule(orderId: number): void {
+  fs.cpSync(path.join(__dirname, '..', 'fixtures', FAULT_MODULE), path.join(SHOP_DIR, 'modules', FAULT_MODULE), { recursive: true });
+  execFileSync(PHP, ['-d', 'memory_limit=1G', path.join(SHOP_DIR, 'bin/console'), 'prestashop:module', 'install', FAULT_MODULE], { stdio: 'pipe', timeout: 120_000 });
+  psJson(`Configuration::updateGlobalValue('COOLPAY_E2E_FAIL_ORDER', ${Number(orderId)}); echo json_encode(['ok' => true]);`);
+}
+
+export function removeFaultModule(): void {
+  try {
+    execFileSync(PHP, ['-d', 'memory_limit=1G', path.join(SHOP_DIR, 'bin/console'), 'prestashop:module', 'uninstall', FAULT_MODULE], { stdio: 'pipe', timeout: 120_000 });
+  } finally {
+    fs.rmSync(path.join(SHOP_DIR, 'modules', FAULT_MODULE), { recursive: true, force: true });
+    psJson(`Configuration::deleteByName('COOLPAY_E2E_FAIL_ORDER'); echo json_encode(['ok' => true]);`);
+  }
 }
 
 /**
