@@ -48,15 +48,15 @@ composer() {
 # The shipped vendor/ must hold the pinned library package exactly as committed (every file, no file added, removed,
 # or changed) and Composer's own autoload files, nothing else.
 check_vendor() {
-  local vendor=$1 bundled=$1/coolpay-id/coolpay-php
+  local vendor=$1 bundled=$1/cool-payment/coolpay-php
   if ! diff -r "$BUILD/sdk" "$bundled" > /dev/null; then
     echo "The bundled coolpay-php package differs from commit $SDK_PIN:" >&2
     diff -rq "$BUILD/sdk" "$bundled" >&2 || true
     exit 1
   fi
   local entries expected
-  entries=$(cd "$vendor" && find . -mindepth 1 -not -path './coolpay-id/coolpay-php/*' | LC_ALL=C sort)
-  expected=$(printf '%s\n' ./autoload.php ./composer ./coolpay-id ./coolpay-id/coolpay-php \
+  entries=$(cd "$vendor" && find . -mindepth 1 -not -path './cool-payment/coolpay-php/*' | LC_ALL=C sort)
+  expected=$(printf '%s\n' ./autoload.php ./composer ./cool-payment ./cool-payment/coolpay-php \
     ./composer/ClassLoader.php ./composer/InstalledVersions.php ./composer/LICENSE ./composer/autoload_classmap.php \
     ./composer/autoload_namespaces.php ./composer/autoload_psr4.php ./composer/autoload_real.php \
     ./composer/autoload_static.php ./composer/installed.json ./composer/installed.php ./composer/platform_check.php \
@@ -84,7 +84,7 @@ cd "$STAGE"
 "$PHP" -r '
   $file = $argv[1];
   $json = json_decode(file_get_contents($file), true);
-  $json["repositories"] = [["type" => "path", "url" => $argv[2], "options" => ["symlink" => false, "versions" => ["coolpay-id/coolpay-php" => $argv[3]]]]];
+  $json["repositories"] = [["type" => "path", "url" => $argv[2], "options" => ["symlink" => false, "versions" => ["cool-payment/coolpay-php" => $argv[3]]]]];
   file_put_contents($file, json_encode($json, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
 ' "$STAGE/composer.json" ../sdk "$SDK_VERSION"
 composer install --no-dev --optimize-autoloader --classmap-authoritative --no-interaction --no-progress --quiet
@@ -92,7 +92,7 @@ cp "$ROOT/composer.json" "$STAGE/composer.json"
 rm -f "$STAGE/composer.lock"
 
 # The library files init.php requires must be there (a partial export would fail at runtime).
-BUNDLED="$STAGE/vendor/coolpay-id/coolpay-php"
+BUNDLED="$STAGE/vendor/cool-payment/coolpay-php"
 test -f "$BUNDLED/src/Internal/SecretStore.php"
 check_vendor "$STAGE/vendor"
 

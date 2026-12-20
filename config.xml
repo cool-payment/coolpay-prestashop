@@ -2,7 +2,7 @@
 <module>
     <name>coolpay</name>
     <displayName><![CDATA[CoolPay]]></displayName>
-    <version><![CDATA[1.0.0]]></version>
+    <version><![CDATA[1.0.1]]></version>
     <description><![CDATA[Accept QRIS and Virtual Account payments through the CoolPay payment popup.]]></description>
     <author><![CDATA[PT Hobicode Teknologi Indonesia]]></author>
     <tab><![CDATA[payments_gateways]]></tab>

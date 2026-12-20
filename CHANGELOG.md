@@ -2,6 +2,14 @@
 
 Semua perubahan penting modul ini dicatat di sini. Format mengikuti [Keep a Changelog](https://keepachangelog.com/id-ID/1.1.0/) dan versi mengikuti [Semantic Versioning](https://semver.org/lang/id/).
 
+## [1.0.1] - 2026-12-20
+
+### Diubah
+
+- Library CoolPay PHP bawaan naik ke 1.0.1 (`cool-payment/coolpay-php`). Kodenya sama, hanya nama paket dan versi di
+  `User-Agent` yang berubah. Nama paket Composer modul ini sekarang mengikuti nama organisasi GitHub,
+  `cool-payment`.
+
 ## [1.0.0] - 2026-12-19
 
 ### Ditambahkan

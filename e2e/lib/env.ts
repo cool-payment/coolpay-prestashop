@@ -8,7 +8,7 @@ export const SITE_URL = process.env.PS_SITE_URL || 'http://localhost:8082';
 export const SHOP_DIR = process.env.PS_SHOP_DIR || path.join(LAB_DIR, 'sites/prestashop');
 export const PHP = process.env.PS_PHP || path.join(LAB_DIR, 'bin/php');
 export const SCREENSHOT_DIR = process.env.SCREENSHOT_DIR || path.join(LAB_DIR, 'screenshots/prestashop');
-export const MODULE_ZIP = process.env.COOLPAY_MODULE_ZIP || path.join(__dirname, '..', '..', 'dist', 'coolpay-1.0.0.zip');
+export const MODULE_ZIP = process.env.COOLPAY_MODULE_ZIP || path.join(__dirname, '..', '..', 'dist', 'coolpay-1.0.1.zip');
 
 /** The back-office folder (the installer gives it a random name). */
 export function adminDir(): string {
