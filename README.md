@@ -169,6 +169,16 @@ Copot modul dari Manajer Modul hanya jika tidak ada lagi pesanan yang menunggu p
 - status **Menunggu pembayaran CoolPay** disembunyikan (pesanan lama tetap menampilkan riwayatnya),
 - tabel `coolpay_order`, `coolpay_session`, dan `coolpay_event` sengaja tidak dihapus, supaya callback pesanan lama tetap cocok jika modul dipasang lagi. Hapus manual jika tidak diperlukan.
 
+## Pakai AI?
+
+Modul ini dipasang tanpa coding. Kalau Anda mengubah toko dengan bantuan asisten AI coding seperti Claude Code, Codex, atau Cursor, pasang skill CoolPay di folder proyek Anda. Dengan skill ini, AI tahu cara kerja CoolPay dan tidak menulis ulang yang sudah dikerjakan modul ini.
+
+```bash
+npx skills add cool-payment/skills
+```
+
+Panduan lengkap: [coolpay.id/docs/ai-coding](https://coolpay.id/docs/ai-coding).
+
 ## Pengembangan
 
 ```bash
